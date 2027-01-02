@@ -1,0 +1,465 @@
+///|
+fn[T] fail_elab(msg : String, span : @elab.Span) -> T raise @elab.ElabFail {
+  raise @elab.ElabFail::Failed(@elab.Diag::error(msg, span~))
+}
+
+///|
+fn raw_id(name : String) -> @elab.Ident {
+  @elab.Ident::raw(name)
+}
+
+///|
+fn ty_is_bool(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(Bool) => true
+    Named(tref, []) => tref.name == "Bool"
+    _ => false
+  }
+}
+
+///|
+/// Generates `AnsiColor::from_ansi16`, `AnsiColor::to_rgb`, `AnsiColor::fg_code`,
+/// `AnsiColor::bg_code`, and `AnsiColor::ul_code` from the `AnsiColor` enum variants.
+#graft.decl_elab("ansi_palette")
+pub fn elab_ansi_palette(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  guard site is Attr(target~, span~, ..) else {
+    fail_elab("#@gen.ansi_palette only applies to enums", @elab.Span::empty())
+  }
+  guard target is Enum(decl) else {
+    fail_elab("#@gen.ansi_palette only applies to enums", span)
+  }
+  let ty_id = raw_id(decl.name)
+  let base_names : Array[String] = []
+  for v in decl.variants {
+    if v.fields.is_empty() {
+      base_names.push(v.name)
+    }
+  }
+  if base_names.length() != 16 {
+    fail_elab(
+      "#@gen.ansi_palette expects 16 unit ANSI color variants, found \{base_names.length()}",
+      span,
+    )
+  }
+
+  let from_arms : Array[@elab.Quote] = []
+  let rgb_arms : Array[@elab.Quote] = []
+  let fg_arms : Array[@elab.Quote] = []
+  let bg_arms : Array[@elab.Quote] = []
+  let ul_arms : Array[@elab.Quote] = []
+  for i in 0..<16 {
+    let v_id = raw_id(base_names[i])
+    let fg_lit = @elab.Lit::str(
+      (if i < 8 { 30 + i } else { 90 + (i - 8) }).to_string(),
+    )
+    let bg_lit = @elab.Lit::str(
+      (if i < 8 { 40 + i } else { 100 + (i - 8) }).to_string(),
+    )
+    let ul_lit = @elab.Lit::str("58;5;\{i}")
+    if i == 15 {
+      from_arms.push(@graft.quote! { _ => $v_id })
+    } else {
+      from_arms.push(@graft.quote! { $i => $v_id })
+    }
+    rgb_arms.push(@graft.quote! { $v_id => hex_to_rgb(ansi16_rgb_table[$i]) })
+    fg_arms.push(@graft.quote! { $v_id => $fg_lit })
+    bg_arms.push(@graft.quote! { $v_id => $bg_lit })
+    ul_arms.push(@graft.quote! { $v_id => $ul_lit })
+  }
+
+  let rgb_doc = @elab.Quote::doc(
+    "Resolves this color to standard xterm sRGB `(r, g, b)`.",
+  )
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      pub fn $ty_id::from_ansi16(idx : Int32) -> $ty_id {
+        match idx & 15 {
+          $*(from_arms, "\n")
+        }
+      }
+    },
+    @graft.quote! {
+      $(rgb_doc)pub fn $ty_id::to_rgb(self : $ty_id) -> (Byte, Byte, Byte) {
+        let rgb = match self {
+          $*(rgb_arms, "\n")
+          Indexed(n) => index256_to_rgb(n.to_int())
+          Rgb(rb, gb, bb) => #(r = rb.to_int(), g = gb.to_int(), b = bb.to_int())
+        }
+        (rgb.r.to_byte(), rgb.g.to_byte(), rgb.b.to_byte())
+      }
+    },
+    @graft.quote! {
+      fn $ty_id::fg_code(self : $ty_id) -> String {
+        match self {
+          $*(fg_arms, "\n")
+          Indexed(n) => "38;5;" + n.to_int().to_string()
+          Rgb(r, g, b) => "38;2;" + r.to_int().to_string() + ";" + g.to_int().to_string() + ";" + b.to_int().to_string()
+        }
+      }
+    },
+    @graft.quote! {
+      fn $ty_id::bg_code(self : $ty_id) -> String {
+        match self {
+          $*(bg_arms, "\n")
+          Indexed(n) => "48;5;" + n.to_int().to_string()
+          Rgb(r, g, b) => "48;2;" + r.to_int().to_string() + ";" + g.to_int().to_string() + ";" + b.to_int().to_string()
+        }
+      }
+    },
+    @graft.quote! {
+      fn $ty_id::ul_code(self : $ty_id) -> String {
+        match self {
+          $*(ul_arms, "\n")
+          Indexed(n) => "58;5;" + n.to_int().to_string()
+          Rgb(r, g, b) => "58;2;" + r.to_int().to_string() + ";" + g.to_int().to_string() + ";" + b.to_int().to_string()
+        }
+      }
+    },
+  ]
+
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="ansi_palette(16 base + Indexed/Rgb)",
+  )
+}
+
+///|
+fn color_setter_quote(
+  ty_id : @elab.Ident,
+  method_name : String,
+  field_name : String,
+) -> @elab.Quote {
+  let m_id = raw_id(method_name)
+  let f_id = raw_id(field_name)
+  @graft.quote! {
+    pub fn $ty_id::$m_id(self : $ty_id, c : AnsiColor) -> $ty_id {
+      { ..self, $f_id: Some(c), }
+    }
+  }
+}
+
+///|
+/// Generates fluent boolean attribute setters (`bold`, `dim`, `italic`, `blink`,
+/// `rapid_blink`, `invert`, `hidden`, `strikethrough`, `overline`) and color setters
+/// (`fg`, `bg`, `underline_color`) on `Style` from its struct fields.
+#graft.decl_elab("sgr_style")
+pub fn elab_sgr_style(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  guard site is Attr(target~, span~, ..) else {
+    fail_elab("#@gen.sgr_style only applies to structs", @elab.Span::empty())
+  }
+  guard target is Struct(decl) else {
+    fail_elab("#@gen.sgr_style only applies to structs", span)
+  }
+  let name = decl.name
+  let ty_id = raw_id(name)
+  let items : Array[@elab.Quote] = []
+  for f in decl.fields {
+    let fname = f.name
+    if fname == "fg_color" {
+      items.push(color_setter_quote(ty_id, "fg", "fg_color"))
+    } else if fname == "bg_color" {
+      items.push(color_setter_quote(ty_id, "bg", "bg_color"))
+    } else if fname == "ul_color" {
+      items.push(color_setter_quote(ty_id, "underline_color", "ul_color"))
+    } else if fname.has_prefix("is_") && ty_is_bool(f.ty) {
+      let m_id = raw_id(
+        fname.clamped_view(start=3, end=fname.length()).to_owned(),
+      )
+      let f_id = raw_id(fname)
+      items.push(
+        @graft.quote! {
+          pub fn $ty_id::$m_id(self : $ty_id) -> $ty_id {
+            { ..self, $f_id: true, }
+          }
+        },
+      )
+    }
+  }
+  if items.is_empty() {
+    fail_elab("#@gen.sgr_style found no style fields on '\{name}'", span)
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="sgr_style(\{items.length()} builders)",
+  )
+}
+
+///|
+/// Generates `Theme::<role>(self : Theme, s : String) -> String` painter methods
+/// for every `<role>_style : @ansi.Style` field on `Theme`.
+#graft.decl_elab("theme_painters")
+pub fn elab_theme_painters(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  guard site is Attr(target~, span~, ..) else {
+    fail_elab(
+      "#@gen.theme_painters only applies to structs",
+      @elab.Span::empty(),
+    )
+  }
+  guard target is Struct(decl) else {
+    fail_elab("#@gen.theme_painters only applies to structs", span)
+  }
+  let name = decl.name
+  let ty_id = raw_id(name)
+  let items : Array[@elab.Quote] = []
+  for f in decl.fields {
+    if f.name.has_suffix("_style") {
+      let role_id = raw_id(
+        f.name.clamped_view(start=0, end=f.name.length() - 6).to_owned(),
+      )
+      let f_id = raw_id(f.name)
+      items.push(
+        @graft.quote! {
+          pub fn $ty_id::$role_id(self : $ty_id, s : String) -> String {
+            self.$f_id.paint_for(s, self.level)
+          }
+        },
+      )
+    }
+  }
+  if items.is_empty() {
+    fail_elab("#@gen.theme_painters found no *_style fields on '\{name}'", span)
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="theme_painters(\{items.length()} roles)",
+  )
+}
+
+///|
+/// Generates typed numeric option & positional argument getters on `Matches`:
+/// `get_i32`, `get_i64`, `get_double`, `arg_i32`, `arg_i64`, and `arg_double`.
+#graft.decl_elab("typed_getters")
+pub fn elab_typed_getters(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  guard site is Attr(target~, span~, ..) else {
+    fail_elab(
+      "#@gen.typed_getters only applies to structs",
+      @elab.Span::empty(),
+    )
+  }
+  guard target is Struct(decl) else {
+    fail_elab("#@gen.typed_getters only applies to structs", span)
+  }
+  let ty_id = raw_id(decl.name)
+  let specs : Array[#(
+    sfx : String,
+    ty : String,
+    parser : String,
+    kind : String,
+    doc_kind : String,
+  )] = [
+    #(
+      sfx = "i32",
+      ty = "Int32",
+      parser = "parse_i32",
+      kind = "integer",
+      doc_kind = "signed 32-bit integer",
+    ),
+    #(
+      sfx = "i64",
+      ty = "Int64",
+      parser = "parse_i64",
+      kind = "integer",
+      doc_kind = "signed 64-bit integer",
+    ),
+    #(
+      sfx = "double",
+      ty = "Double",
+      parser = "parse_double",
+      kind = "number",
+      doc_kind = "`Double`",
+    ),
+  ]
+  let items : Array[@elab.Quote] = []
+  for s in specs {
+    let #(sfx~, ty~, parser~, kind~, doc_kind~) = s
+    let get_id = raw_id("get_\{sfx}")
+    let arg_id = raw_id("arg_\{sfx}")
+    let ret_id = raw_id(ty)
+    let parser_id = raw_id(parser)
+    let err_prefix = @elab.Lit::str("invalid \{kind} '")
+
+    let get_doc = @elab.Quote::doc(
+      "Parses an option value as a \{doc_kind}, raising `ParseError` if\nthe option was supplied with an invalid \{kind}.",
+    )
+    items.push(
+      @graft.quote! {
+        $(get_doc)pub fn $ty_id::$get_id(
+          self : $ty_id,
+          name : String,
+        ) -> $ret_id? raise ParseError {
+          let key = normalize_long(name)
+          guard self.get_one(key) is Some(raw) else { return None }
+          guard $parser_id(raw) is Some(v) else {
+            raise ParseError::new(
+              $err_prefix + raw + "' for '" + key + "'",
+              usage=self.usage,
+              help_cmd=self.help_cmd,
+            )
+          }
+          Some(v)
+        }
+      },
+    )
+
+    let arg_doc = @elab.Quote::doc(
+      "Parses a named positional argument as a \{doc_kind}.",
+    )
+    items.push(
+      @graft.quote! {
+        $(arg_doc)pub fn $ty_id::$arg_id(
+          self : $ty_id,
+          name : String,
+        ) -> $ret_id? raise ParseError {
+          guard self.arg(name) is Some(raw) else { return None }
+          guard $parser_id(raw) is Some(v) else {
+            raise ParseError::new(
+              $err_prefix + raw + "' for '<" + name + ">'",
+              usage=self.usage,
+              help_cmd=self.help_cmd,
+            )
+          }
+          Some(v)
+        }
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="typed_getters(6 numeric getters)",
+  )
+}
+
+///|
+/// Generates `pub impl ArgValue` implementations for built-in scalar types
+/// (`String`, `Int32`, `Int64`, `Double`, `Bool`) and container types (`U?`, `Array[U]`)
+/// from a concise pipe-delimited table.
+#graft.decl_elab("arg_value_impls")
+pub fn elab_arg_value_impls(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  ignore(ctx)
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_elab(
+      "@gen.arg_value_impls! must be invoked as `const _ = @gen.arg_value_impls! { ... }`",
+      @elab.Span::empty(),
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  let mut scalar_count : Int32 = 0
+  for line_view in raw_body.split("\n") {
+    let line = line_view.to_owned().trim().to_owned()
+    if line.is_empty() || line.has_prefix("//") {
+      continue
+    }
+    let cols : Array[String] = []
+    for part_view in line.split("|") {
+      cols.push(part_view.to_owned().trim().to_owned())
+    }
+    if cols.length() != 4 {
+      fail_elab(
+        "@gen.arg_value_impls! expects `Type | parse_expr | ValueParser | TYPE_NAME`",
+        span,
+      )
+    }
+    let ty_stx = @elab.Syntax::from_raw(cols[0], kind=Type, span~)
+    let parse_stx = @elab.Syntax::from_raw(cols[1], kind=Expr, span~)
+    let vp_id = raw_id(cols[2])
+    let tname_lit = @elab.Lit::str(cols[3])
+    items.push(
+      @graft.quote! {
+        pub impl ArgValue for $ty_stx with parse_cli(raw) {
+          $parse_stx
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl ArgValue for $ty_stx with cli_value_parser(_witness) {
+          ValueParser::$vp_id
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl ArgValue for $ty_stx with cli_type_name(_witness) {
+          $tname_lit
+        }
+      },
+    )
+    scalar_count = scalar_count + 1
+  }
+  if scalar_count == 0 {
+    fail_elab("@gen.arg_value_impls! requires at least one scalar row", span)
+  }
+  items.push(
+    @graft.quote! {
+      pub impl[U : ArgValue] ArgValue for U? with parse_cli(raw) {
+        let parsed : U? = ArgValue::parse_cli(raw)
+        match parsed {
+          Some(v) => Some(Some(v))
+          None => None
+        }
+      }
+    },
+  )
+  items.push(
+    @graft.quote! {
+      pub impl[U : ArgValue] ArgValue for U? with cli_value_parser(_witness) {
+        ArgValue::cli_value_parser((None : U?))
+      }
+    },
+  )
+  items.push(
+    @graft.quote! {
+      pub impl[U : ArgValue] ArgValue for U? with cli_type_name(_witness) {
+        ArgValue::cli_type_name((None : U?))
+      }
+    },
+  )
+  items.push(
+    @graft.quote! {
+      pub impl[U : ArgValue] ArgValue for Array[U] with parse_cli(raw) {
+        let parsed : U? = ArgValue::parse_cli(raw)
+        match parsed {
+          Some(v) => Some([v])
+          None => None
+        }
+      }
+    },
+  )
+  items.push(
+    @graft.quote! {
+      pub impl[U : ArgValue] ArgValue for Array[U] with cli_value_parser(_witness) {
+        ArgValue::cli_value_parser((None : U?))
+      }
+    },
+  )
+  items.push(
+    @graft.quote! {
+      pub impl[U : ArgValue] ArgValue for Array[U] with cli_type_name(_witness) {
+        ArgValue::cli_type_name((None : U?))
+      }
+    },
+  )
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="arg_value_impls(\{scalar_count} scalars + Option/Array)",
+  )
+}

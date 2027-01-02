@@ -1,0 +1,584 @@
+///|
+/// Match Type classifying each CLI field's compile-time option shape:
+/// - `Bool`      -> `"flag"` (boolean switch `--name`, negatable in patch mode)
+/// - `Option[U]` -> `"optional"` (optional value option `--name <VAL>`)
+/// - `Array[U]`  -> `"repeatable"` (repeatable option `--name <VAL>`, `multiple=true`)
+/// - `T`         -> `"required"` (required value option `--name <VAL>`)
+pub type CliFieldKind[V] = match V {
+  Bool => "flag"
+  _? => "optional"
+  Array[_] => "repeatable"
+  _ => "required"
+}
+
+///|
+/// Projects a `NamedTuple` row `R` to its positional argument tuple for `Fn[Args, Out]`.
+pub type RowArgs[R : NamedTuple] = match R {
+  #() => ()
+  #(_ : V, ..Rest) => (V, ..RowArgs[Rest])
+}
+
+///|
+/// Rejects unsupported nested container CLI shapes (`Option[Option[T]]`,
+/// `Array[Option[T]]`, `Array[Array[T]]`) with a caller-facing `CompileError`.
+pub type CheckedCliField[K : Label, V] = match V {
+  _?? => CompileError["cli/row: nested Option[Option[...]] is unsupported on CLI field ", K]
+  Array[_?] => CompileError["cli/row: Array[Option[...]] is unsupported on CLI field ", K]
+  Array[Array[_]] => CompileError["cli/row: nested Array[Array[...]] is unsupported on CLI field ", K]
+  _ => V
+}
+
+///|
+/// Validates every field of a flat `NamedTuple` row `R` via `CheckedCliField`.
+pub type CheckedCliRow[R : NamedTuple] = match R {
+  #() => #()
+  #(K : V, ..Rest) => #(K : CheckedCliField[K, V], ..CheckedCliRow[Rest])
+}
+
+///|
+/// Validates every positional argument of a `Tuple` `Args` via `CheckedCliField`.
+pub type CheckedCliTuple[Args : Tuple] = match Args {
+  () => ()
+  (H, ..Tail) => (CheckedCliField["positional", H], ..CheckedCliTuple[Tail])
+}
+
+///|
+/// Recursively validates a nested `NamedTuple` field via `CheckedCliField`.
+pub type CheckedDeepCliField[K : Label, V] = match V {
+  Sub : NamedTuple => CheckedDeepCliRow[Sub]
+  _ => CheckedCliField[K, V]
+}
+
+///|
+/// Recursively validates a nested `NamedTuple` config row `R`, rejecting
+/// unsupported nested containers at any depth with `CompileError`.
+pub type CheckedDeepCliRow[R : NamedTuple] = match R {
+  #() => #()
+  #(K : V, ..Rest) => #(
+    K : CheckedDeepCliField[K, V],
+    ..CheckedDeepCliRow[Rest]
+  )
+}
+
+///|
+/// Ambient environment lookup capability for `using (env : CliEnv)` helpers.
+pub(all) struct CliEnv {
+  prefix : String
+  lookup : (String) -> String?
+}
+
+///|
+/// Returns an empty environment lookup capability.
+pub fn CliEnv::empty() -> CliEnv {
+  { prefix: "", lookup: _ => None, }
+}
+
+///|
+/// Creates an environment lookup capability from a callback and optional prefix.
+pub fn CliEnv::new(
+  lookup : (String) -> String?,
+  prefix~ : String = "",
+) -> CliEnv {
+  { prefix, lookup, }
+}
+
+///|
+/// Creates an environment lookup capability backed by a `Map[String, String]`.
+pub fn CliEnv::from_map(
+  vars : Map[String, String],
+  prefix~ : String = "",
+) -> CliEnv {
+  { prefix, lookup: k => vars.get(k), }
+}
+
+///|
+/// Converts a `snake_case` field label into a `kebab-case` CLI flag name.
+pub fn label_to_kebab(s : String) -> String {
+  s.replace_all(old="_", new="-")
+}
+
+///|
+/// Wraps a type-hint token (e.g. from `ArgValue::cli_type_name`) into `<TYPE>`.
+pub fn placeholder_for(type_hint : String) -> String {
+  "<\{type_hint}>"
+}
+
+///|
+/// Joins an optional kebab-case section prefix with a `snake_case` field label.
+pub fn join_flag_name(prefix : String, raw_label : String) -> String {
+  let kebab = label_to_kebab(raw_label)
+  if prefix.is_empty() {
+    kebab
+  } else {
+    "\{prefix}-\{kebab}"
+  }
+}
+
+///|
+/// Computes the uppercase environment variable name for a kebab-case CLI name.
+/// Returns `""` when `bind_env` is `false` and `env_prefix` is empty.
+pub fn env_var_for(
+  full_kebab : String,
+  env_prefix : String,
+  bind_env : Bool,
+) -> String {
+  if !bind_env && env_prefix.is_empty() {
+    return ""
+  }
+  let base = full_kebab.replace_all(old="-", new="_").to_upper()
+  if env_prefix.is_empty() {
+    base
+  } else {
+    let pfx = env_prefix.replace_all(old="-", new="_").to_upper()
+    if pfx.has_suffix("_") {
+      "\{pfx}\{base}"
+    } else {
+      "\{pfx}_\{base}"
+    }
+  }
+}
+
+///|
+/// Parses a single raw CLI string into `V : @cli.ArgValue`, raising a structured
+/// `@cli.ParseError` naming `label`, `usage`, and `help_cmd` on failure.
+pub fn[V : @cli.ArgValue] parse_checked(
+  raw : String,
+  label : String,
+  m : @cli.Matches,
+) -> V raise @cli.ParseError {
+  let parsed : V? = @cli.ArgValue::parse_cli(raw)
+  match parsed {
+    Some(v) => v
+    None => {
+      let tname = @cli.ArgValue::cli_type_name((None : V?))
+      raise @cli.ParseError::new(
+        "invalid \{tname} '\{raw}' for '\{label}'",
+        usage=m.usage(),
+        help_cmd=m.help_cmd(),
+      )
+    }
+  }
+}
+
+///|
+/// Returns the compile-time field kind tag (`"flag"`, `"optional"`,
+/// `"repeatable"`, or `"required"`) for field type `V`.
+#graft.monomorph
+pub fn[V] cli_field_kind_name() -> String {
+  @tuple.label_name[CliFieldKind[V]]()
+}
+
+///|
+#doc(hidden)
+pub struct OptCtx {
+  prefix : String
+  patch : Bool
+  env_prefix : String
+  bind_env : Bool
+}
+
+///|
+#doc(hidden)
+pub fn OptCtx::new(
+  patch~ : Bool = false,
+  env_prefix~ : String = "",
+  bind_env~ : Bool = false,
+) -> OptCtx {
+  { prefix: "", patch, env_prefix, bind_env, }
+}
+
+///|
+#doc(hidden)
+pub fn OptCtx::child(self : OptCtx, raw_label : String) -> OptCtx {
+  { ..self, prefix: join_flag_name(self.prefix, raw_label), }
+}
+
+///|
+#doc(hidden)
+pub fn OptCtx::flag(
+  self : OptCtx,
+  cmd : @cli.Command,
+  raw_label : String,
+) -> @cli.Command {
+  let full_name = join_flag_name(self.prefix, raw_label)
+  let env_var = env_var_for(full_name, self.env_prefix, self.bind_env)
+  cmd.opt(
+    @cli.Opt::flag(
+      full_name,
+      if self.patch {
+        "Override boolean flag --\{full_name}"
+      } else {
+        "Enable --\{full_name}"
+      },
+      env_var~,
+      negatable=self.patch,
+    ),
+  )
+}
+
+///|
+#doc(hidden)
+pub fn[U : @cli.ArgValue] OptCtx::opt(
+  self : OptCtx,
+  cmd : @cli.Command,
+  raw_label : String,
+  witness : U?,
+) -> @cli.Command {
+  let full_name = join_flag_name(self.prefix, raw_label)
+  let env_var = env_var_for(full_name, self.env_prefix, self.bind_env)
+  let ph = placeholder_for(@cli.ArgValue::cli_type_name(witness))
+  cmd.opt(
+    @cli.Opt::value(
+      full_name,
+      if self.patch {
+        "Override optional \{full_name}"
+      } else {
+        "Optional \{full_name}"
+      },
+      ph,
+      env_var~,
+      required=false,
+      value_parser=@cli.ArgValue::cli_value_parser(witness),
+    ),
+  )
+}
+
+///|
+#doc(hidden)
+pub fn[U : @cli.ArgValue] OptCtx::many(
+  self : OptCtx,
+  cmd : @cli.Command,
+  raw_label : String,
+  witness : U?,
+) -> @cli.Command {
+  let full_name = join_flag_name(self.prefix, raw_label)
+  let env_var = env_var_for(full_name, self.env_prefix, self.bind_env)
+  let ph = placeholder_for(@cli.ArgValue::cli_type_name(witness))
+  cmd.opt(
+    @cli.Opt::value(
+      full_name,
+      if self.patch {
+        "Override repeatable \{full_name}"
+      } else {
+        "Repeatable \{full_name}"
+      },
+      ph,
+      env_var~,
+      multiple=true,
+      value_parser=@cli.ArgValue::cli_value_parser(witness),
+    ),
+  )
+}
+
+///|
+#doc(hidden)
+pub fn[V : @cli.ArgValue] OptCtx::req(
+  self : OptCtx,
+  cmd : @cli.Command,
+  raw_label : String,
+  witness : V?,
+) -> @cli.Command {
+  let full_name = join_flag_name(self.prefix, raw_label)
+  let env_var = env_var_for(full_name, self.env_prefix, self.bind_env)
+  let ph = placeholder_for(@cli.ArgValue::cli_type_name(witness))
+  cmd.opt(
+    @cli.Opt::value(
+      full_name,
+      if self.patch { "Override \{full_name}" } else { "Set \{full_name}" },
+      ph,
+      env_var~,
+      required=!self.patch,
+      value_parser=@cli.ArgValue::cli_value_parser(witness),
+    ),
+  )
+}
+
+///|
+#doc(hidden)
+pub fn[U : @cli.ArgValue] OptCtx::pos_opt(
+  self : OptCtx,
+  cmd : @cli.Command,
+  idx : Int32,
+  witness : U?,
+) -> @cli.Command {
+  let arg_name = "arg\{idx}"
+  let env_var = env_var_for(arg_name, self.env_prefix, self.bind_env)
+  cmd.arg(
+    @cli.Arg::new(
+      arg_name,
+      "Optional \{@cli.ArgValue::cli_type_name(witness)} argument",
+      required=false,
+      env_var~,
+      value_parser=@cli.ArgValue::cli_value_parser(witness),
+    ),
+  )
+}
+
+///|
+#doc(hidden)
+pub fn[U : @cli.ArgValue] OptCtx::pos_many(
+  self : OptCtx,
+  cmd : @cli.Command,
+  idx : Int32,
+  witness : U?,
+) -> @cli.Command {
+  let arg_name = "arg\{idx}"
+  let env_var = env_var_for(arg_name, self.env_prefix, self.bind_env)
+  cmd.arg(
+    @cli.Arg::new(
+      arg_name,
+      "Repeatable \{@cli.ArgValue::cli_type_name(witness)} arguments",
+      required=false,
+      multiple=true,
+      env_var~,
+      value_parser=@cli.ArgValue::cli_value_parser(witness),
+    ),
+  )
+}
+
+///|
+#doc(hidden)
+pub fn[V : @cli.ArgValue] OptCtx::pos_req(
+  self : OptCtx,
+  cmd : @cli.Command,
+  idx : Int32,
+  witness : V?,
+) -> @cli.Command {
+  let arg_name = "arg\{idx}"
+  let env_var = env_var_for(arg_name, self.env_prefix, self.bind_env)
+  cmd.arg(
+    @cli.Arg::new(
+      arg_name,
+      "Required \{@cli.ArgValue::cli_type_name(witness)} argument",
+      required=true,
+      env_var~,
+      value_parser=@cli.ArgValue::cli_value_parser(witness),
+    ),
+  )
+}
+
+///|
+#doc(hidden)
+pub struct MatchReader {
+  matches : @cli.Matches
+  prefix : String
+}
+
+///|
+#doc(hidden)
+pub fn MatchReader::new(matches : @cli.Matches) -> MatchReader {
+  { matches, prefix: "", }
+}
+
+///|
+#doc(hidden)
+pub fn MatchReader::child(
+  self : MatchReader,
+  raw_label : String,
+) -> MatchReader {
+  { ..self, prefix: join_flag_name(self.prefix, raw_label), }
+}
+
+///|
+#doc(hidden)
+pub fn MatchReader::flag(self : MatchReader, raw_label : String) -> Bool {
+  self.matches.has_flag(join_flag_name(self.prefix, raw_label))
+}
+
+///|
+#doc(hidden)
+pub fn[U : @cli.ArgValue] MatchReader::opt(
+  self : MatchReader,
+  raw_label : String,
+) -> U? raise @cli.ParseError {
+  let full_name = join_flag_name(self.prefix, raw_label)
+  match self.matches.get_one(full_name) {
+    Some(raw) => Some(parse_checked(raw, "--\{full_name}", self.matches))
+    None => None
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[U : @cli.ArgValue] MatchReader::many(
+  self : MatchReader,
+  raw_label : String,
+) -> Array[U] raise @cli.ParseError {
+  let full_name = join_flag_name(self.prefix, raw_label)
+  let out : Array[U] = []
+  for raw in self.matches.get_many(full_name) {
+    out.push(parse_checked(raw, "--\{full_name}", self.matches))
+  }
+  out
+}
+
+///|
+#doc(hidden)
+pub fn[V : @cli.ArgValue] MatchReader::req(
+  self : MatchReader,
+  raw_label : String,
+) -> V raise @cli.ParseError {
+  let full_name = join_flag_name(self.prefix, raw_label)
+  match self.matches.get_one(full_name) {
+    Some(raw) => parse_checked(raw, "--\{full_name}", self.matches)
+    None =>
+      raise @cli.ParseError::new(
+        "missing required option '--\{full_name}'",
+        usage=self.matches.usage(),
+        help_cmd=self.matches.help_cmd(),
+      )
+  }
+}
+
+///|
+#doc(hidden)
+pub fn MatchReader::patch_flag(
+  self : MatchReader,
+  raw_label : String,
+) -> Bool? {
+  self.matches.get_bool(join_flag_name(self.prefix, raw_label))
+}
+
+///|
+#doc(hidden)
+pub fn[U : @cli.ArgValue] MatchReader::patch_opt(
+  self : MatchReader,
+  raw_label : String,
+) -> U?? raise @cli.ParseError {
+  let full_name = join_flag_name(self.prefix, raw_label)
+  match self.matches.get_one(full_name) {
+    Some(raw) => Some(Some(parse_checked(raw, "--\{full_name}", self.matches)))
+    None => None
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[U : @cli.ArgValue] MatchReader::patch_many(
+  self : MatchReader,
+  raw_label : String,
+) -> Array[U]? raise @cli.ParseError {
+  let full_name = join_flag_name(self.prefix, raw_label)
+  let raws = self.matches.get_many(full_name)
+  if raws.is_empty() {
+    None
+  } else {
+    let out : Array[U] = []
+    for raw in raws {
+      out.push(parse_checked(raw, "--\{full_name}", self.matches))
+    }
+    Some(out)
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[V : @cli.ArgValue] MatchReader::patch_scalar(
+  self : MatchReader,
+  raw_label : String,
+) -> V? raise @cli.ParseError {
+  let full_name = join_flag_name(self.prefix, raw_label)
+  match self.matches.get_one(full_name) {
+    Some(raw) => Some(parse_checked(raw, "--\{full_name}", self.matches))
+    None => None
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[U : @cli.ArgValue] MatchReader::pos_opt(
+  self : MatchReader,
+  idx : Int32,
+) -> U? raise @cli.ParseError {
+  let arg_name = "arg\{idx}"
+  match self.matches.arg(arg_name) {
+    Some(raw) => Some(parse_checked(raw, "<\{arg_name}>", self.matches))
+    None => None
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[U : @cli.ArgValue] MatchReader::pos_many(
+  self : MatchReader,
+  idx : Int32,
+) -> Array[U] raise @cli.ParseError {
+  let arg_name = "arg\{idx}"
+  let label = "<\{arg_name}>"
+  let out : Array[U] = []
+  for raw in self.matches.args(arg_name) {
+    out.push(parse_checked(raw, label, self.matches))
+  }
+  out
+}
+
+///|
+#doc(hidden)
+pub fn[V : @cli.ArgValue] MatchReader::pos_req(
+  self : MatchReader,
+  idx : Int32,
+) -> V raise @cli.ParseError {
+  let arg_name = "arg\{idx}"
+  let label = "<\{arg_name}>"
+  match self.matches.arg(arg_name) {
+    Some(raw) => parse_checked(raw, label, self.matches)
+    None =>
+      raise @cli.ParseError::new(
+        "missing required argument '\{label}'",
+        usage=self.matches.usage(),
+        help_cmd=self.matches.help_cmd(),
+      )
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[R] parse_cmd_result(
+  cmd : @cli.Command,
+  argv : Array[String],
+  env? : (String) -> String?,
+  extract : (MatchReader) -> R raise @cli.ParseError,
+) -> @cli.ParseResult[R] raise @cli.ParseError {
+  match cmd.parse(argv, env?) {
+    @cli.ParseOutcome::Matched(m) =>
+      @cli.ParseResult::Parsed(extract(MatchReader::new(m)))
+    @cli.ParseOutcome::Help(c) => @cli.ParseResult::Help(c)
+    @cli.ParseOutcome::Version(v) => @cli.ParseResult::Version(v)
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[R] unwrap_parse_result(
+  res : @cli.ParseResult[R],
+) -> R raise @cli.ParseError {
+  match res {
+    @cli.ParseResult::Parsed(r) => r
+    @cli.ParseResult::Help(c) => raise @cli.ParseError::new(c.render_help())
+    @cli.ParseResult::Version(v) => raise @cli.ParseError::new(v)
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[R] parse_cmd_matched(
+  cmd : @cli.Command,
+  argv : Array[String],
+  env? : (String) -> String?,
+  extract : (MatchReader) -> R raise @cli.ParseError,
+) -> R raise @cli.ParseError {
+  unwrap_parse_result(parse_cmd_result(cmd, argv, env?, extract))
+}
+
+///|
+#doc(hidden)
+pub fn[A, B] map_parse_result(
+  res : @cli.ParseResult[A],
+  f : (A) -> B,
+) -> @cli.ParseResult[B] {
+  match res {
+    @cli.ParseResult::Parsed(a) => @cli.ParseResult::Parsed(f(a))
+    @cli.ParseResult::Help(c) => @cli.ParseResult::Help(c)
+    @cli.ParseResult::Version(v) => @cli.ParseResult::Version(v)
+  }
+}

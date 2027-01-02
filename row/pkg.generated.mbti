@@ -1,0 +1,32 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/cli/row"
+
+import {
+  "graft-contrib/cli",
+}
+
+// Values
+pub fn env_var_for(String, String, Bool) -> String
+
+pub fn join_flag_name(String, String) -> String
+
+pub fn label_to_kebab(String) -> String
+
+pub fn[V : @cli.ArgValue] parse_checked(String, String, @cli.Matches) -> V raise @cli.ParseError
+
+pub fn placeholder_for(String) -> String
+
+// Errors
+
+// Types and methods
+pub(all) struct CliEnv {
+  prefix : String
+  lookup : (String) -> String?
+}
+pub fn CliEnv::empty() -> Self
+pub fn CliEnv::from_map(Map[String, String], prefix? : String) -> Self
+pub fn CliEnv::new((String) -> String?, prefix? : String) -> Self
+
+// Type aliases
+
+// Traits

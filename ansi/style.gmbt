@@ -1,0 +1,348 @@
+///|
+/// Extended SGR underline style (`CSI 4:<n> m`).
+#derive(Debug, Eq)
+pub(all) enum UnderlineStyle {
+  None
+  Single
+  Double
+  Curly
+  Dotted
+  Dashed
+}
+
+///|
+/// Fluent ANSI SGR style builder.
+#@gen.sgr_style
+#derive(Debug, Eq)
+pub struct Style {
+  fg_color : AnsiColor?
+  bg_color : AnsiColor?
+  ul_color : AnsiColor?
+  is_bold : Bool
+  is_dim : Bool
+  is_italic : Bool
+  underline_style_val : UnderlineStyle
+  is_blink : Bool
+  is_rapid_blink : Bool
+  is_invert : Bool
+  is_hidden : Bool
+  is_strikethrough : Bool
+  is_overline : Bool
+}
+
+///|
+pub fn Style::new() -> Style {
+  {
+    fg_color: None,
+    bg_color: None,
+    ul_color: None,
+    is_bold: false,
+    is_dim: false,
+    is_italic: false,
+    underline_style_val: .None,
+    is_blink: false,
+    is_rapid_blink: false,
+    is_invert: false,
+    is_hidden: false,
+    is_strikethrough: false,
+    is_overline: false,
+  }
+}
+
+///|
+pub fn Style::is_empty(self : Style) -> Bool {
+  self == Style::new()
+}
+
+///|
+pub fn Style::underline(self : Style) -> Style {
+  { ..self, underline_style_val: .Single, }
+}
+
+///|
+pub fn Style::underline_style(self : Style, st : UnderlineStyle) -> Style {
+  { ..self, underline_style_val: st, }
+}
+
+///|
+/// Overlays attributes set in `other` onto `self`.
+pub fn Style::merge(self : Style, other : Style) -> Style {
+  let ul_st = if other.underline_style_val is None {
+    self.underline_style_val
+  } else {
+    other.underline_style_val
+  }
+  {
+    fg_color: match other.fg_color {
+      Some(_) => other.fg_color
+      None => self.fg_color
+    },
+    bg_color: match other.bg_color {
+      Some(_) => other.bg_color
+      None => self.bg_color
+    },
+    ul_color: match other.ul_color {
+      Some(_) => other.ul_color
+      None => self.ul_color
+    },
+    is_bold: self.is_bold || other.is_bold,
+    is_dim: self.is_dim || other.is_dim,
+    is_italic: self.is_italic || other.is_italic,
+    underline_style_val: ul_st,
+    is_blink: self.is_blink || other.is_blink,
+    is_rapid_blink: self.is_rapid_blink || other.is_rapid_blink,
+    is_invert: self.is_invert || other.is_invert,
+    is_hidden: self.is_hidden || other.is_hidden,
+    is_strikethrough: self.is_strikethrough || other.is_strikethrough,
+    is_overline: self.is_overline || other.is_overline,
+  }
+}
+
+///|
+priv type SgrBuf = Array[String]
+
+///|
+priv type ToggleCodes = #(on : String, off : String)
+
+///|
+fn push_underline_code(s : Style) using (parts : SgrBuf) -> Unit {
+  match s.underline_style_val {
+    None => ()
+    Single => parts.push("4")
+    Double => parts.push("4:2")
+    Curly => parts.push("4:3")
+    Dotted => parts.push("4:4")
+    Dashed => parts.push("4:5")
+  }
+}
+
+///|
+fn push_bool_toggle(prev : Bool, next : Bool, codes : ToggleCodes) using (
+  parts : SgrBuf,
+) -> Unit {
+  if prev != next {
+    parts.push(if next { codes.on } else { codes.off })
+  }
+}
+
+///|
+/// Returns the semicolon-separated SGR parameter string (empty if unstyled).
+pub fn Style::sgr_code(self : Style) -> String {
+  self.sgr_code_for(.TrueColor)
+}
+
+///|
+/// Returns the SGR parameter string downgraded to `level`.
+pub fn Style::sgr_code_for(self : Style, level : ColorLevel) -> String {
+  if level is None {
+    return ""
+  }
+  given parts : SgrBuf = []
+  if self.is_bold {
+    parts.push("1")
+  }
+  if self.is_dim {
+    parts.push("2")
+  }
+  if self.is_italic {
+    parts.push("3")
+  }
+  push_underline_code(self)
+  if self.is_blink {
+    parts.push("5")
+  }
+  if self.is_rapid_blink {
+    parts.push("6")
+  }
+  if self.is_invert {
+    parts.push("7")
+  }
+  if self.is_hidden {
+    parts.push("8")
+  }
+  if self.is_strikethrough {
+    parts.push("9")
+  }
+  if self.is_overline {
+    parts.push("53")
+  }
+  if self.fg_color is Some(c) {
+    if c.downgrade(level) is Some(dc) {
+      parts.push(dc.fg_code())
+    }
+  }
+  if self.bg_color is Some(c) {
+    if c.downgrade(level) is Some(dc) {
+      parts.push(dc.bg_code())
+    }
+  }
+  if self.ul_color is Some(c) && (level is TrueColor || level is Ansi256) {
+    if c.downgrade(level) is Some(dc) {
+      parts.push(dc.ul_code())
+    }
+  }
+  parts.join(";")
+}
+
+///|
+/// Computes the minimal SGR transition sequence from `prev` to `next`.
+/// Returns `""` when `prev == next`.
+pub fn Style::diff_sgr(prev : Style, next : Style) -> String {
+  if prev == next {
+    return ""
+  }
+  if next.is_empty() {
+    return "\u{1b}[0m"
+  }
+  if prev.is_empty() {
+    return "\u{1b}[\{next.sgr_code()}m"
+  }
+  given parts : SgrBuf = []
+  if (prev.is_bold && !next.is_bold) || (prev.is_dim && !next.is_dim) {
+    parts.push("22")
+    if next.is_bold {
+      parts.push("1")
+    }
+    if next.is_dim {
+      parts.push("2")
+    }
+  } else {
+    if !prev.is_bold && next.is_bold {
+      parts.push("1")
+    }
+    if !prev.is_dim && next.is_dim {
+      parts.push("2")
+    }
+  }
+  push_bool_toggle(prev.is_italic, next.is_italic, #(on = "3", off = "23"))
+  if prev.underline_style_val != next.underline_style_val {
+    if next.underline_style_val is None {
+      parts.push("24")
+    } else {
+      push_underline_code(next)
+    }
+  }
+  if (prev.is_blink && !next.is_blink) ||
+    (prev.is_rapid_blink && !next.is_rapid_blink) {
+    parts.push("25")
+    if next.is_blink {
+      parts.push("5")
+    }
+    if next.is_rapid_blink {
+      parts.push("6")
+    }
+  } else {
+    if !prev.is_blink && next.is_blink {
+      parts.push("5")
+    }
+    if !prev.is_rapid_blink && next.is_rapid_blink {
+      parts.push("6")
+    }
+  }
+  push_bool_toggle(prev.is_invert, next.is_invert, #(on = "7", off = "27"))
+  push_bool_toggle(prev.is_hidden, next.is_hidden, #(on = "8", off = "28"))
+  push_bool_toggle(
+    prev.is_strikethrough,
+    next.is_strikethrough,
+    #(on = "9", off = "29"),
+  )
+  push_bool_toggle(prev.is_overline, next.is_overline, #(on = "53", off = "55"))
+  if prev.fg_color != next.fg_color {
+    match next.fg_color {
+      Some(c) => parts.push(c.fg_code())
+      None => parts.push("39")
+    }
+  }
+  if prev.bg_color != next.bg_color {
+    match next.bg_color {
+      Some(c) => parts.push(c.bg_code())
+      None => parts.push("49")
+    }
+  }
+  if prev.ul_color != next.ul_color {
+    match next.ul_color {
+      Some(c) => parts.push(c.ul_code())
+      None => parts.push("59")
+    }
+  }
+  let diff_seq = "\u{1b}[\{parts.join(";")}m"
+  let reset_seq = "\u{1b}[0;\{next.sgr_code()}m"
+  if reset_seq.length() < diff_seq.length() {
+    reset_seq
+  } else {
+    diff_seq
+  }
+}
+
+///|
+/// Wraps `text` in ANSI SGR escape sequences when `enabled` is true.
+pub fn Style::paint(
+  self : Style,
+  text : String,
+  enabled~ : Bool = true,
+) -> String {
+  if !enabled || text.is_empty() {
+    return text
+  }
+  let code = self.sgr_code()
+  if code.is_empty() {
+    text
+  } else {
+    "\u{1b}[\{code}m\{text}\u{1b}[0m"
+  }
+}
+
+///|
+/// Wraps `text` in ANSI SGR escape sequences downgraded to `level`.
+pub fn Style::paint_for(
+  self : Style,
+  text : String,
+  level : ColorLevel,
+) -> String {
+  if level is None || text.is_empty() {
+    return text
+  }
+  let code = self.sgr_code_for(level)
+  if code.is_empty() {
+    text
+  } else {
+    "\u{1b}[\{code}m\{text}\u{1b}[0m"
+  }
+}
+
+///|
+fn sanitize_osc8_field(s : String, strip_semicolon : Bool) -> String {
+  let sb = StringBuilder()
+  for ch in s {
+    let c = ch.to_int()
+    if c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F) {
+      continue
+    }
+    if strip_semicolon && ch == ';' {
+      continue
+    }
+    sb.write_char(ch)
+  }
+  sb.to_string()
+}
+
+///|
+/// Wraps `text` in an OSC 8 terminal hyperlink sequence, stripping control
+/// characters from `uri` and `id` to prevent escape-sequence injection.
+pub fn hyperlink(
+  uri : String,
+  text : String,
+  id~ : String = "",
+  enabled~ : Bool = true,
+) -> String {
+  if !enabled {
+    return text
+  }
+  let clean_uri = sanitize_osc8_field(uri, false)
+  if clean_uri.is_empty() {
+    return text
+  }
+  let clean_id = sanitize_osc8_field(id, true)
+  let params = if clean_id.is_empty() { "" } else { "id=\{clean_id}" }
+  "\u{1b}]8;\{params};\{clean_uri}\u{1b}\\\{text}\u{1b}]8;;\u{1b}\\"
+}

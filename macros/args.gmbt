@@ -1,0 +1,1093 @@
+///|
+priv enum FieldRole {
+  RoleOpt
+  RoleFlag
+  RoleArg
+}
+
+///|
+priv struct ParsedFieldSpec {
+  field_name : String
+  role : FieldRole
+  val_kind : FieldValueKind
+  cli_name : String
+  short : String
+  value_name : String
+  default_val : String?
+  default_missing_value : String
+  possible_values : Array[String]
+  value_delimiter : String
+  env_var : String
+  help : String
+  help_heading : String
+  required : Bool
+  negatable : Bool
+  hidden : Bool
+  global : Bool
+  overrides_self : Bool
+}
+
+///|
+fn is_array_kind(kind : FieldValueKind) -> Bool {
+  match kind {
+    ValArrayString | ValArrayInt | ValArrayInt64 | ValArrayDouble => true
+    _ => false
+  }
+}
+
+///|
+fn parse_possible_values_csv(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in raw.split(",") {
+    let trimmed = part.to_owned().trim().to_owned()
+    if !trimmed.is_empty() {
+      out.push(trimmed)
+    }
+  }
+  out
+}
+
+///|
+priv enum CliPkg {
+  Bare
+  Alias(String)
+}
+
+///|
+fn normalize_pkg_alias(raw : String) -> String {
+  let mut s = raw.trim().to_owned()
+  if s.has_prefix("@") {
+    s = s.clamped_view(start=1, end=s.length()).to_owned()
+  }
+  if s.has_suffix(".") {
+    s = s.clamped_view(start=0, end=s.length() - 1).to_owned()
+  }
+  s.trim().to_owned()
+}
+
+///|
+fn resolve_cli_pkg(ctx : @elab.DeclCtx, explicit_pkg : String?) -> CliPkg {
+  match explicit_pkg {
+    Some(p) => {
+      let al = normalize_pkg_alias(p)
+      if al.is_empty() {
+        Bare
+      } else {
+        Alias(al)
+      }
+    }
+    None =>
+      if ctx.query().pkg_name() == "graft-contrib/cli" {
+        Bare
+      } else {
+        Alias("cli")
+      }
+  }
+}
+
+///|
+fn raw_id(name : String) -> @elab.Ident {
+  @elab.Ident::raw(name)
+}
+
+///|
+fn trim_start_quote(q : @elab.Quote) -> @elab.Quote {
+  let nodes = q.nodes.copy()
+  while !nodes.is_empty() {
+    match nodes[0] {
+      Tokens(s) => {
+        let t = s.trim_start().to_owned()
+        if t.is_empty() {
+          ignore(nodes.remove(0))
+        } else {
+          nodes[0] = Tokens(t)
+          break
+        }
+      }
+      _ => break
+    }
+  }
+  { nodes, }
+}
+
+///|
+fn trim_end_quote(q : @elab.Quote) -> @elab.Quote {
+  let nodes = q.nodes.copy()
+  while !nodes.is_empty() {
+    let last = nodes.length() - 1
+    match nodes[last] {
+      Tokens(s) => {
+        let t = s.trim_end().to_owned()
+        if t.is_empty() {
+          ignore(nodes.pop())
+        } else {
+          nodes[last] = Tokens(t)
+          break
+        }
+      }
+      _ => break
+    }
+  }
+  { nodes, }
+}
+
+///|
+fn trim_quote(q : @elab.Quote) -> @elab.Quote {
+  trim_end_quote(trim_start_quote(q))
+}
+
+///|
+fn cli_sym(pkg : CliPkg, sym : String) -> @elab.Quote {
+  let sym_id = @elab.Ident::raw(sym)
+  match pkg {
+    Bare => trim_quote(@graft.quote! { $sym_id })
+    Alias(al) => {
+      let al_id = @elab.Ident::raw(al)
+      trim_quote(@graft.quote! { @$al_id.$sym_id })
+    }
+  }
+}
+
+///|
+fn vis_prefix(is_pub : Bool) -> @elab.Quote {
+  if is_pub {
+    trim_start_quote(@graft.quote! { pub })
+  } else {
+    @elab.Quote::empty()
+  }
+}
+
+///|
+fn kv_str(key : String, val : String) -> @elab.Quote {
+  let k_id = @elab.Ident::raw(key)
+  let v_lit = @elab.Lit::str(val)
+  trim_quote(@graft.quote! { , $k_id=$v_lit })
+}
+
+///|
+fn kv_bool_true(key : String) -> @elab.Quote {
+  let k_id = @elab.Ident::raw(key)
+  trim_quote(@graft.quote! { , $k_id=true })
+}
+
+///|
+fn kv_str_arr(key : String, items : Array[String]) -> @elab.Quote {
+  let k_id = @elab.Ident::raw(key)
+  let lits = items.map(fn(s) { @elab.Lit::str(s) })
+  trim_quote(@graft.quote! { , $k_id=[$*(lits, ", ")] })
+}
+
+///|
+fn is_optional_kind(kind : FieldValueKind) -> Bool {
+  match kind {
+    ValOptString | ValOptInt | ValOptInt64 | ValOptDouble => true
+    _ => false
+  }
+}
+
+///|
+fn strip_leading_dashes(s : String) -> String {
+  if s.has_prefix("--") {
+    s.clamped_view(start=2, end=s.length()).to_owned()
+  } else if s.has_prefix("-") {
+    s.clamped_view(start=1, end=s.length()).to_owned()
+  } else {
+    s
+  }
+}
+
+///|
+fn match_cli_field_attr(attr : @elab.AttrView) -> FieldRole? {
+  if attr.name == "opt" || attr.name.has_suffix(".opt") {
+    Some(RoleOpt)
+  } else if attr.name == "flag" || attr.name.has_suffix(".flag") {
+    Some(RoleFlag)
+  } else if attr.name == "arg" || attr.name.has_suffix(".arg") {
+    Some(RoleArg)
+  } else {
+    None
+  }
+}
+
+///|
+fn[T] fail_elab(msg : String, span : @elab.Span) -> T raise @elab.ElabFail {
+  raise @elab.ElabFail::Failed(@elab.Diag::error(msg, span~))
+}
+
+///|
+fn args_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "cli.args",
+    keys=[
+      @schema.AttrKeySpec::new("name", Str, doc="CLI command name."),
+      @schema.AttrKeySpec::new("about", Str, doc="Short command description."),
+      @schema.AttrKeySpec::new("version", Str, doc="Command version string."),
+      @schema.AttrKeySpec::new(
+        "allow_negative_numbers",
+        Bool,
+        doc="Allow negative numeric arguments without `--`.",
+      ),
+      @schema.AttrKeySpec::new("pkg", Str, doc="Package qualifier override."),
+    ],
+  )
+}
+
+///|
+fn opt_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "cli.opt",
+    keys=[
+      @schema.AttrKeySpec::new(
+        "short",
+        Str,
+        doc="Single-character short flag.",
+      ),
+      @schema.AttrKeySpec::new("long", Str, doc="Long option name."),
+      @schema.AttrKeySpec::new(
+        "value_name",
+        Str,
+        doc="Placeholder shown in help output.",
+      ),
+      @schema.AttrKeySpec::new("default", Str, doc="Default option value."),
+      @schema.AttrKeySpec::new(
+        "default_missing_value",
+        Str,
+        doc="Value used when the option is present without an explicit argument.",
+      ),
+      @schema.AttrKeySpec::new(
+        "possible_values",
+        Str,
+        doc="Comma-separated list of accepted option values.",
+      ),
+      @schema.AttrKeySpec::new(
+        "value_delimiter",
+        Str,
+        doc="Delimiter splitting a single argument into multiple values.",
+      ),
+      @schema.AttrKeySpec::new(
+        "env",
+        Str,
+        doc="Environment variable fallback.",
+      ),
+      @schema.AttrKeySpec::new("help", Str, doc="Option help description."),
+      @schema.AttrKeySpec::new(
+        "help_heading",
+        Str,
+        doc="Custom help section heading.",
+      ),
+      @schema.AttrKeySpec::new(
+        "required",
+        Bool,
+        doc="Whether the option is required.",
+      ),
+      @schema.AttrKeySpec::new(
+        "hidden",
+        Bool,
+        doc="Hide this option from rendered help.",
+      ),
+      @schema.AttrKeySpec::new(
+        "global",
+        Bool,
+        doc="Propagate this option across subcommands.",
+      ),
+      @schema.AttrKeySpec::new(
+        "overrides_self",
+        Bool,
+        doc="Allow repeated occurrences to override the previous value.",
+      ),
+    ],
+  )
+}
+
+///|
+fn flag_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "cli.flag",
+    keys=[
+      @schema.AttrKeySpec::new(
+        "short",
+        Str,
+        doc="Single-character short flag.",
+      ),
+      @schema.AttrKeySpec::new("long", Str, doc="Long flag name."),
+      @schema.AttrKeySpec::new(
+        "env",
+        Str,
+        doc="Environment variable fallback.",
+      ),
+      @schema.AttrKeySpec::new("help", Str, doc="Flag help description."),
+      @schema.AttrKeySpec::new(
+        "help_heading",
+        Str,
+        doc="Custom help section heading.",
+      ),
+      @schema.AttrKeySpec::new(
+        "negatable",
+        Bool,
+        doc="Allow `--no-<flag>` negation.",
+      ),
+      @schema.AttrKeySpec::new(
+        "hidden",
+        Bool,
+        doc="Hide this flag from rendered help.",
+      ),
+      @schema.AttrKeySpec::new(
+        "global",
+        Bool,
+        doc="Propagate this flag across subcommands.",
+      ),
+    ],
+  )
+}
+
+///|
+fn arg_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "cli.arg",
+    keys=[
+      @schema.AttrKeySpec::new("name", Str, doc="Positional argument name."),
+      @schema.AttrKeySpec::new("help", Str, doc="Argument help description."),
+      @schema.AttrKeySpec::new(
+        "help_heading",
+        Str,
+        doc="Custom help section heading.",
+      ),
+      @schema.AttrKeySpec::new(
+        "required",
+        Bool,
+        doc="Whether the argument is required.",
+      ),
+      @schema.AttrKeySpec::new("default", Str, doc="Default argument value."),
+      @schema.AttrKeySpec::new(
+        "env",
+        Str,
+        doc="Environment variable fallback.",
+      ),
+      @schema.AttrKeySpec::new(
+        "possible_values",
+        Str,
+        doc="Comma-separated list of accepted argument values.",
+      ),
+      @schema.AttrKeySpec::new(
+        "value_delimiter",
+        Str,
+        doc="Delimiter splitting a single argument into multiple values.",
+      ),
+      @schema.AttrKeySpec::new(
+        "hidden",
+        Bool,
+        doc="Hide this argument from rendered help.",
+      ),
+    ],
+  )
+}
+
+///|
+fn parse_field_spec(
+  f : @elab.FieldView,
+) -> ParsedFieldSpec raise @elab.ElabFail {
+  guard field_value_kind_from_ty(f.ty) is Some(val_kind) else {
+    fail_elab(
+      "#@cli.args field '\{f.name}' has unsupported type '\{f.ty.to_source()}' (supported: String, Int, Int64, Double, Bool, Option[String], Option[Int], Option[Int64], Option[Double], Array[String], Array[Int], Array[Int64], Array[Double])",
+      f.span,
+    )
+  }
+  let mut found_role : FieldRole? = None
+  let mut attr_args = @elab.Syntax::empty()
+  let mut attr_span = f.span
+  for fa in f.attrs {
+    match match_cli_field_attr(fa) {
+      Some(role) => {
+        if found_role is Some(_) {
+          fail_elab(
+            "#@cli.args field '\{f.name}' may carry at most one of #@cli.opt, #@cli.flag, or #@cli.arg",
+            fa.span,
+          )
+        }
+        found_role = Some(role)
+        attr_args = fa.args
+        attr_span = fa.span
+      }
+      None => ()
+    }
+  }
+  let role : FieldRole = match found_role {
+    Some(r) => r
+    None =>
+      match val_kind {
+        ValBool => .RoleFlag
+        _ => .RoleOpt
+      }
+  }
+  let schema = match role {
+    RoleOpt => opt_schema()
+    RoleFlag => flag_schema()
+    RoleArg => arg_schema()
+  }
+  let parsed = schema.parse(attr_args) catch {
+    @elab.ElabFail::Failed(diag) =>
+      raise @elab.ElabFail::Failed(
+        @elab.Diag::error(
+          "#@\{schema.name} on '\{f.name}': \{diag.message}",
+          span=diag.span,
+        ),
+      )
+    e => raise e
+  }
+  let short = match parsed.get_str("short") {
+    Some(s) => strip_leading_dashes(s)
+    None => ""
+  }
+  let long_opt = match parsed.get_str("long") {
+    Some(s) => Some(strip_leading_dashes(s))
+    None => None
+  }
+  let arg_name_opt = parsed.get_str("name")
+  let value_name_opt = parsed.get_str("value_name")
+  let default_val = parsed.get_str("default")
+  let default_missing_value = parsed.get_str("default_missing_value").unwrap_or(
+    "",
+  )
+  let possible_values = match parsed.get_str("possible_values") {
+    Some(csv) => parse_possible_values_csv(csv)
+    None => []
+  }
+  let value_delimiter = parsed.get_str("value_delimiter").unwrap_or("")
+  let env_var = parsed.get_str("env").unwrap_or("")
+  let help = parsed.get_str("help").unwrap_or("")
+  let help_heading = parsed.get_str("help_heading").unwrap_or("")
+  let required_opt = parsed.get_bool("required")
+  let negatable = parsed.get_bool("negatable").unwrap_or(false)
+  let hidden = parsed.get_bool("hidden").unwrap_or(false)
+  let global = parsed.get_bool("global").unwrap_or(false)
+  let overrides_self = parsed.get_bool("overrides_self").unwrap_or(false)
+
+  match role {
+    RoleOpt =>
+      if val_kind is ValBool {
+        fail_elab(
+          "#@cli.opt on '\{f.name}' cannot have type Bool; use #@cli.flag instead",
+          attr_span,
+        )
+      }
+    RoleFlag =>
+      match val_kind {
+        ValBool | ValInt => ()
+        _ =>
+          fail_elab(
+            "#@cli.flag on '\{f.name}' requires type Bool (or Int for flag count), got '\{f.ty.to_source()}'",
+            attr_span,
+          )
+      }
+    RoleArg =>
+      if val_kind is ValBool {
+        fail_elab(
+          "#@cli.arg on '\{f.name}' cannot have type Bool; use #@cli.flag instead",
+          attr_span,
+        )
+      }
+  }
+
+  if !short.is_empty() && short.length() != 1 {
+    fail_elab(
+      "#@cli.args field '\{f.name}': short option '\{short}' must be a single character",
+      parsed.value_span("short").unwrap_or(attr_span),
+    )
+  }
+
+  let default_kebab = to_kebab_case(f.name)
+  let cli_name = match role {
+    RoleArg => arg_name_opt.unwrap_or(default_kebab)
+    RoleOpt | RoleFlag => long_opt.unwrap_or(default_kebab)
+  }
+  if cli_name.is_empty() {
+    fail_elab(
+      "#@cli.args field '\{f.name}' resolved to an empty CLI name",
+      attr_span,
+    )
+  }
+  let value_name = value_name_opt.unwrap_or(to_upper_placeholder(cli_name))
+
+  let required = match role {
+    RoleFlag => false
+    RoleOpt | RoleArg =>
+      match required_opt {
+        Some(r) => r
+        None =>
+          if is_optional_kind(val_kind) || is_array_kind(val_kind) {
+            false
+          } else {
+            default_val is None
+          }
+      }
+  }
+
+  if required && default_val is Some(_) {
+    fail_elab(
+      "#@cli.args field '\{f.name}' cannot set both required=true and default",
+      attr_span,
+    )
+  }
+  if required && is_optional_kind(val_kind) {
+    fail_elab(
+      "#@cli.args field '\{f.name}' has Option type and cannot be required=true",
+      attr_span,
+    )
+  }
+  if !required &&
+    !(role is RoleFlag) &&
+    !is_optional_kind(val_kind) &&
+    !is_array_kind(val_kind) &&
+    default_val is None {
+    fail_elab(
+      "#@cli.args field '\{f.name}' is non-optional with required=false and must provide default=\"...\"",
+      attr_span,
+    )
+  }
+  if default_val is Some(dv) {
+    let def_span = parsed.value_span("default").unwrap_or(attr_span)
+    if !possible_values.is_empty() && !possible_values.contains(dv) {
+      fail_elab(
+        "#@cli.args field '\{f.name}' has default '\{dv}' not in possible_values [\{possible_values.join(", ")}]",
+        def_span,
+      )
+    }
+    match val_kind {
+      ValInt | ValOptInt | ValArrayInt =>
+        if @elab.parse_signed_i32(dv) is None {
+          fail_elab(
+            "#@cli.args field '\{f.name}' has invalid integer default '\{dv}'",
+            def_span,
+          )
+        }
+      ValInt64 | ValOptInt64 | ValArrayInt64 =>
+        if dv.contains(".") ||
+          dv.contains("e") ||
+          dv.contains("E") ||
+          !is_valid_double_str(dv) {
+          fail_elab(
+            "#@cli.args field '\{f.name}' has invalid integer default '\{dv}'",
+            def_span,
+          )
+        }
+      ValDouble | ValOptDouble | ValArrayDouble =>
+        if !is_valid_double_str(dv) {
+          fail_elab(
+            "#@cli.args field '\{f.name}' has invalid floating-point default '\{dv}'",
+            def_span,
+          )
+        }
+      _ => ()
+    }
+  }
+
+  {
+    field_name: f.name,
+    role,
+    val_kind,
+    cli_name,
+    short,
+    value_name,
+    default_val,
+    default_missing_value,
+    possible_values,
+    value_delimiter,
+    env_var,
+    help,
+    help_heading,
+    required,
+    negatable,
+    hidden,
+    global,
+    overrides_self,
+  }
+}
+
+///|
+fn opt_builder_quote(spec : ParsedFieldSpec) using (
+  pkg : CliPkg,
+) -> @elab.Quote {
+  let name_lit = @elab.Lit::str(spec.cli_name)
+  let help_lit = @elab.Lit::str(spec.help)
+  let extras : Array[@elab.Quote] = []
+  match spec.role {
+    RoleFlag => {
+      let opt_sym = cli_sym(pkg, "Opt")
+      if !spec.short.is_empty() {
+        extras.push(kv_str("short", spec.short))
+      }
+      if !spec.env_var.is_empty() {
+        extras.push(kv_str("env_var", spec.env_var))
+      }
+      if spec.negatable {
+        extras.push(kv_bool_true("negatable"))
+      }
+      if spec.hidden {
+        extras.push(kv_bool_true("hidden"))
+      }
+      if spec.global {
+        extras.push(kv_bool_true("global"))
+      }
+      if !spec.help_heading.is_empty() {
+        extras.push(kv_str("help_heading", spec.help_heading))
+      }
+      @graft.quote! {
+        .opt($opt_sym::flag($name_lit, $help_lit$*(extras, "")))
+      }
+    }
+    RoleOpt => {
+      let opt_sym = cli_sym(pkg, "Opt")
+      let vname_lit = @elab.Lit::str(spec.value_name)
+      if !spec.short.is_empty() {
+        extras.push(kv_str("short", spec.short))
+      }
+      if spec.default_val is Some(dv) {
+        extras.push(kv_str("default_val", dv))
+      }
+      if !spec.default_missing_value.is_empty() {
+        extras.push(kv_str("default_missing_value", spec.default_missing_value))
+      }
+      if !spec.possible_values.is_empty() {
+        extras.push(kv_str_arr("possible_values", spec.possible_values))
+      }
+      if !spec.value_delimiter.is_empty() {
+        extras.push(kv_str("value_delimiter", spec.value_delimiter))
+      }
+      if !spec.env_var.is_empty() {
+        extras.push(kv_str("env_var", spec.env_var))
+      }
+      if spec.required {
+        extras.push(kv_bool_true("required"))
+      }
+      if is_array_kind(spec.val_kind) {
+        extras.push(kv_bool_true("multiple"))
+      }
+      if spec.hidden {
+        extras.push(kv_bool_true("hidden"))
+      }
+      if spec.global {
+        extras.push(kv_bool_true("global"))
+      }
+      if spec.overrides_self {
+        extras.push(kv_bool_true("overrides_self"))
+      }
+      if !spec.help_heading.is_empty() {
+        extras.push(kv_str("help_heading", spec.help_heading))
+      }
+      @graft.quote! {
+        .opt($opt_sym::value($name_lit, $help_lit, $vname_lit$*(extras, "")))
+      }
+    }
+    RoleArg => {
+      let arg_sym = cli_sym(pkg, "Arg")
+      if spec.required {
+        extras.push(kv_bool_true("required"))
+      }
+      if is_array_kind(spec.val_kind) {
+        extras.push(kv_bool_true("multiple"))
+      }
+      if !spec.possible_values.is_empty() {
+        extras.push(kv_str_arr("possible_values", spec.possible_values))
+      }
+      if spec.default_val is Some(dv) {
+        extras.push(kv_str("default_val", dv))
+      }
+      if !spec.env_var.is_empty() {
+        extras.push(kv_str("env_var", spec.env_var))
+      }
+      if !spec.value_delimiter.is_empty() {
+        extras.push(kv_str("value_delimiter", spec.value_delimiter))
+      }
+      if spec.hidden {
+        extras.push(kv_bool_true("hidden"))
+      }
+      if !spec.help_heading.is_empty() {
+        extras.push(kv_str("help_heading", spec.help_heading))
+      }
+      @graft.quote! {
+        .arg($arg_sym::new($name_lit, $help_lit$*(extras, "")))
+      }
+    }
+  }
+}
+
+///|
+fn let_getter_quote(
+  fname : String,
+  getter_method : String,
+  key : String,
+) -> @elab.Quote {
+  let f_id = raw_id(fname)
+  let get_id = raw_id(getter_method)
+  let key_lit = @elab.Lit::str(key)
+  @graft.quote! { let $f_id = m.$get_id($key_lit) }
+}
+
+///|
+fn guard_getter_quote(
+  fname : String,
+  getter_method : String,
+  key : String,
+  err_msg : String,
+) using (pkg : CliPkg) -> @elab.Quote {
+  let f_id = raw_id(fname)
+  let get_id = raw_id(getter_method)
+  let key_lit = @elab.Lit::str(key)
+  let err_sym = cli_sym(pkg, "ParseError")
+  let err_lit = @elab.Lit::str(err_msg)
+  @graft.quote! {
+    guard m.$get_id($key_lit) is Some($f_id) else {
+      raise $err_sym::new($err_lit)
+    }
+  }
+}
+
+///|
+fn array_numeric_extract_quote(
+  fname : String,
+  source_method : String,
+  key : String,
+  elem_ty : String,
+  parser_fn : String,
+  kind : String,
+  display_label : String,
+) using (pkg : CliPkg) -> @elab.Quote {
+  let f_id = raw_id(fname)
+  let src_id = raw_id(source_method)
+  let elem_id = raw_id(elem_ty)
+  let key_lit = @elab.Lit::str(key)
+  let parser_sym = cli_sym(pkg, parser_fn)
+  let err_sym = cli_sym(pkg, "ParseError")
+  let prefix_lit = @elab.Lit::str("invalid \{kind} '")
+  let suffix_lit = @elab.Lit::str("' for '\{display_label}'")
+  @graft.quote! {
+    let $f_id : Array[$elem_id] = []
+    for __raw in m.$src_id($key_lit) {
+      guard $parser_sym(__raw) is Some(__v) else {
+        raise $err_sym::new(
+          $prefix_lit + __raw + $suffix_lit,
+          usage=m.usage(),
+          help_cmd=m.help_cmd(),
+        )
+      }
+      $f_id.push(__v)
+    }
+  }
+}
+
+///|
+fn field_extract_quote(spec : ParsedFieldSpec) using (
+  pkg : CliPkg,
+) -> @elab.Quote {
+  let fname = spec.field_name
+  match spec.role {
+    RoleFlag =>
+      match spec.val_kind {
+        ValBool => let_getter_quote(fname, "has_flag", spec.cli_name)
+        _ => let_getter_quote(fname, "flag_count", spec.cli_name)
+      }
+    RoleOpt => {
+      let err_msg = "missing required option '--\{spec.cli_name}'"
+      match spec.val_kind {
+        ValString =>
+          guard_getter_quote(fname, "get_one", spec.cli_name, err_msg)
+        ValInt => guard_getter_quote(fname, "get_i32", spec.cli_name, err_msg)
+        ValInt64 => guard_getter_quote(fname, "get_i64", spec.cli_name, err_msg)
+        ValDouble =>
+          guard_getter_quote(fname, "get_double", spec.cli_name, err_msg)
+        ValOptString => let_getter_quote(fname, "get_one", spec.cli_name)
+        ValOptInt => let_getter_quote(fname, "get_i32", spec.cli_name)
+        ValOptInt64 => let_getter_quote(fname, "get_i64", spec.cli_name)
+        ValOptDouble => let_getter_quote(fname, "get_double", spec.cli_name)
+        ValArrayString => let_getter_quote(fname, "get_many", spec.cli_name)
+        ValArrayInt =>
+          array_numeric_extract_quote(
+            fname,
+            "get_many",
+            spec.cli_name,
+            "Int",
+            "parse_i32",
+            "integer",
+            "--\{spec.cli_name}",
+          )
+        ValArrayInt64 =>
+          array_numeric_extract_quote(
+            fname,
+            "get_many",
+            spec.cli_name,
+            "Int64",
+            "parse_i64",
+            "integer",
+            "--\{spec.cli_name}",
+          )
+        ValArrayDouble =>
+          array_numeric_extract_quote(
+            fname,
+            "get_many",
+            spec.cli_name,
+            "Double",
+            "parse_double",
+            "number",
+            "--\{spec.cli_name}",
+          )
+        ValBool => let_getter_quote(fname, "has_flag", spec.cli_name)
+      }
+    }
+    RoleArg => {
+      let err_msg = "missing required argument '<\{spec.cli_name}>'"
+      match spec.val_kind {
+        ValString => guard_getter_quote(fname, "arg", spec.cli_name, err_msg)
+        ValInt => guard_getter_quote(fname, "arg_i32", spec.cli_name, err_msg)
+        ValInt64 => guard_getter_quote(fname, "arg_i64", spec.cli_name, err_msg)
+        ValDouble =>
+          guard_getter_quote(fname, "arg_double", spec.cli_name, err_msg)
+        ValOptString => let_getter_quote(fname, "arg", spec.cli_name)
+        ValOptInt => let_getter_quote(fname, "arg_i32", spec.cli_name)
+        ValOptInt64 => let_getter_quote(fname, "arg_i64", spec.cli_name)
+        ValOptDouble => let_getter_quote(fname, "arg_double", spec.cli_name)
+        ValArrayString => let_getter_quote(fname, "args", spec.cli_name)
+        ValArrayInt =>
+          array_numeric_extract_quote(
+            fname,
+            "args",
+            spec.cli_name,
+            "Int",
+            "parse_i32",
+            "integer",
+            "<\{spec.cli_name}>",
+          )
+        ValArrayInt64 =>
+          array_numeric_extract_quote(
+            fname,
+            "args",
+            spec.cli_name,
+            "Int64",
+            "parse_i64",
+            "integer",
+            "<\{spec.cli_name}>",
+          )
+        ValArrayDouble =>
+          array_numeric_extract_quote(
+            fname,
+            "args",
+            spec.cli_name,
+            "Double",
+            "parse_double",
+            "number",
+            "<\{spec.cli_name}>",
+          )
+        ValBool => {
+          let f_id = raw_id(fname)
+          @graft.quote! { let $f_id = false }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Generates `<Name>::command() -> Command`, `<Name>::from_matches(Matches) -> <Name> raise ParseError`,
+/// `<Name>::parse_result(...) -> ParseResult[<Name>] raise ParseError`, and
+/// `<Name>::parse(Array[String], env? : (String) -> String?) -> <Name> raise ParseError`
+/// for a struct annotated with `#@cli.args(...)` and field annotations
+/// `#@cli.opt(...)`, `#@cli.flag(...)`, and `#@cli.arg(...)`.
+#graft.decl_elab("args", helpers=["opt", "flag", "arg"])
+pub fn elab_args(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(target~, args~, span~, ..) else {
+    fail_elab(
+      "#@cli.args only applies as an attribute on a struct declaration",
+      @elab.Span::empty(),
+    )
+  }
+  guard target is Struct(decl) else {
+    fail_elab("#@cli.args only applies to structs", span)
+  }
+  let struct_name = decl.name
+  let is_pub = decl.vis.is_pub()
+  let fields = decl.fields
+  if !decl.type_params.is_empty() {
+    fail_elab("#@cli.args does not support generic structs", span)
+  }
+  if fields.is_empty() {
+    fail_elab("#@cli.args requires at least one field", span)
+  }
+  let parsed = args_schema().parse(args, target~) catch {
+    @elab.ElabFail::Failed(diag) =>
+      raise @elab.ElabFail::Failed(
+        @elab.Diag::error(
+          "#@cli.args on '\{struct_name}': \{diag.message}",
+          span=diag.span,
+        ),
+      )
+    e => raise e
+  }
+  let cmd_name = parsed.get_str("name").unwrap_or(to_kebab_case(struct_name))
+  let about = parsed.get_str("about").unwrap_or("")
+  let version = parsed.get_str("version").unwrap_or("")
+  let allow_negative_numbers = parsed.get_bool(
+    "allow_negative_numbers",
+  ).unwrap_or(false)
+  let explicit_pkg = parsed.get_str("pkg")
+  if cmd_name.is_empty() {
+    let err_span = parsed.value_span("name").unwrap_or(span)
+    fail_elab(
+      "#@cli.args on '\{struct_name}': name must not be empty",
+      err_span,
+    )
+  }
+
+  let specs : Array[ParsedFieldSpec] = []
+  let seen_longs : Map[String, String] = Map([])
+  let seen_shorts : Map[String, String] = Map([])
+  let seen_args : Map[String, String] = Map([])
+  let mut saw_multi_arg = false
+
+  for f in fields {
+    let spec = parse_field_spec(f)
+    match spec.role {
+      RoleOpt | RoleFlag => {
+        if spec.cli_name == "help" {
+          fail_elab(
+            "#@cli.args on '\{struct_name}': option '--help' on field '\{spec.field_name}' collides with built-in '--help'",
+            f.span,
+          )
+        }
+        if spec.short == "h" {
+          fail_elab(
+            "#@cli.args on '\{struct_name}': short option '-h' on field '\{spec.field_name}' collides with built-in '-h'",
+            f.span,
+          )
+        }
+        if !version.is_empty() {
+          if spec.cli_name == "version" {
+            fail_elab(
+              "#@cli.args on '\{struct_name}': option '--version' on field '\{spec.field_name}' collides with built-in '--version'",
+              f.span,
+            )
+          }
+          if spec.short == "V" {
+            fail_elab(
+              "#@cli.args on '\{struct_name}': short option '-V' on field '\{spec.field_name}' collides with built-in '-V'",
+              f.span,
+            )
+          }
+        }
+        if seen_longs.get(spec.cli_name) is Some(prev) {
+          fail_elab(
+            "#@cli.args on '\{struct_name}': duplicate option '--\{spec.cli_name}' on fields '\{prev}' and '\{spec.field_name}'",
+            f.span,
+          )
+        }
+        seen_longs[spec.cli_name] = spec.field_name
+        if !spec.short.is_empty() {
+          if seen_shorts.get(spec.short) is Some(prev) {
+            fail_elab(
+              "#@cli.args on '\{struct_name}': duplicate short option '-\{spec.short}' on fields '\{prev}' and '\{spec.field_name}'",
+              f.span,
+            )
+          }
+          seen_shorts[spec.short] = spec.field_name
+        }
+      }
+      RoleArg => {
+        if saw_multi_arg {
+          fail_elab(
+            "#@cli.args on '\{struct_name}': multiple positional argument must be the last #@cli.arg (found '\{spec.field_name}' after it)",
+            f.span,
+          )
+        }
+        if seen_args.get(spec.cli_name) is Some(prev) {
+          fail_elab(
+            "#@cli.args on '\{struct_name}': duplicate positional argument '\{spec.cli_name}' on fields '\{prev}' and '\{spec.field_name}'",
+            f.span,
+          )
+        }
+        seen_args[spec.cli_name] = spec.field_name
+        if is_array_kind(spec.val_kind) {
+          saw_multi_arg = true
+        }
+      }
+    }
+    specs.push(spec)
+  }
+
+  parsed.record_ide(ctx, target~)
+
+  given pkg : CliPkg = resolve_cli_pkg(ctx, explicit_pkg)
+  let ty_id = raw_id(struct_name)
+  let vis = vis_prefix(is_pub)
+  let cmd_sym = cli_sym(pkg, "Command")
+  let matches_sym = cli_sym(pkg, "Matches")
+  let err_sym = cli_sym(pkg, "ParseError")
+  let res_sym = cli_sym(pkg, "ParseResult")
+  let cmd_name_lit = @elab.Lit::str(cmd_name)
+  let about_lit = @elab.Lit::str(about)
+
+  let cmd_extras : Array[@elab.Quote] = []
+  if !version.is_empty() {
+    cmd_extras.push(kv_str("version", version))
+    cmd_extras.push(kv_bool_true("include_version"))
+  }
+  if allow_negative_numbers {
+    cmd_extras.push(kv_bool_true("allow_negative_numbers"))
+  }
+  let builder_calls : Array[@elab.Quote] = []
+  let extract_stmts : Array[@elab.Quote] = []
+  let field_ids : Array[@elab.Ident] = []
+  for spec in specs {
+    builder_calls.push(opt_builder_quote(spec))
+    extract_stmts.push(field_extract_quote(spec))
+    field_ids.push(raw_id(spec.field_name))
+  }
+
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      $(vis)fn $ty_id::command() -> $cmd_sym {
+        $cmd_sym::new($cmd_name_lit, $about_lit$*(cmd_extras, ""))
+        $*(builder_calls, "\n")
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::from_matches(m : $matches_sym) -> $ty_id raise $err_sym {
+        $*(extract_stmts, "\n")
+        {
+          $*(field_ids, ",\n"),
+        }
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::parse_result(argv : Array[String], env? : (String) -> String?) -> $res_sym[$ty_id] raise $err_sym {
+        match $ty_id::command().parse(argv, env?) {
+          Matched(m) => Parsed($ty_id::from_matches(m))
+          Help(cmd) => Help(cmd)
+          Version(v) => Version(v)
+        }
+      }
+    },
+    @graft.quote! {
+      $(vis)fn $ty_id::parse(argv : Array[String], env? : (String) -> String?) -> $ty_id raise $err_sym {
+        match $ty_id::parse_result(argv, env?) {
+          Parsed(v) => v
+          Help(cmd) => raise $err_sym::new(cmd.render_help())
+          Version(v) => raise $err_sym::new(v)
+        }
+      }
+    },
+  ]
+
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="cli.args(\{specs.length()} fields)",
+  )
+}
+
+///|
+/// Cursor-time IDE hook for `#@cli.args(...)` completions, hovers, and
+/// semantic tokens.
+#graft.ide_elab("args")
+pub fn ide_args(ctx : @elab.IdeCtx, site : @elab.IdeSite) -> @elab.IdeOut {
+  args_schema().ide(ctx, site)
+}

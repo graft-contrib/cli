@@ -1,0 +1,326 @@
+///|
+priv type RgbTriple = #(r : Int32, g : Int32, b : Int32)
+
+///|
+priv type Oklab = #(l : Double, a : Double, b : Double)
+
+///|
+/// Standard xterm 16-color palette (indices 0..15).
+let ansi16_rgb_table : ReadOnlyArray[UInt32] = [
+  0x000000U,
+  0x800000U,
+  0x008000U,
+  0x808000U,
+  0x000080U,
+  0x800080U,
+  0x008080U,
+  0xC0C0C0U,
+  0x808080U,
+  0xFF0000U,
+  0x00FF00U,
+  0xFFFF00U,
+  0x0000FFU,
+  0xFF00FFU,
+  0x00FFFFU,
+  0xFFFFFFU,
+]
+
+///|
+/// Standard xterm 6x6x6 cube channel levels.
+let ansi_cube_levels : ReadOnlyArray[Int32] = [0, 95, 135, 175, 215, 255]
+
+///|
+fn ln_positive(x : Double) -> Double {
+  let mut m = x
+  let mut k = 0
+  let ln2 = 0.6931471805599453
+  while m > 1.4142135623730951 {
+    m *= 0.5
+    k += 1
+  }
+  while m < 0.7071067811865476 {
+    m *= 2.0
+    k -= 1
+  }
+  let y = (m - 1.0) / (m + 1.0)
+  let y2 = y * y
+  let mut term = y
+  let mut sum = y
+  for i in 1..<12 {
+    term *= y2
+    sum += term / (2 * i + 1).to_double()
+  }
+  2.0 * sum + k.to_double() * ln2
+}
+
+///|
+fn exp_inline(x : Double) -> Double {
+  let mut sum = 1.0
+  let mut term = 1.0
+  for i in 1..<24 {
+    term *= x / i.to_double()
+    sum += term
+    if term.abs() < 1.0e-15 {
+      break
+    }
+  }
+  sum
+}
+
+///|
+fn cbrt_inline(x : Double) -> Double {
+  if x == 0.0 {
+    return 0.0
+  }
+  let neg = x < 0.0
+  let target = if neg { -x } else { x }
+  let mut g = if target > 1.0 { target / 3.0 } else { 0.5 }
+  for _ in 0..<14 {
+    let g2 = g * g
+    if g2 == 0.0 {
+      break
+    }
+    g = (2.0 * g + target / g2) / 3.0
+  }
+  if neg {
+    -g
+  } else {
+    g
+  }
+}
+
+///|
+/// Exact sRGB-to-linear lookup table for all 256 byte channel values (zero external deps).
+let srgb_u8_linear_lut : FixedArray[Double] = {
+  let lut = FixedArray::make(256, 0.0)
+  for v in 0..<256 {
+    let c = v.to_double() / 255.0
+    lut[v] = if c <= 0.04045 {
+      c / 12.92
+    } else {
+      let base = (c + 0.055) / 1.055
+      exp_inline(2.4 * ln_positive(base))
+    }
+  }
+  lut
+}
+
+///|
+fn rgb_to_oklab(rgb : RgbTriple) -> Oklab {
+  let lr = srgb_u8_linear_lut[rgb.r & 0xFF]
+  let lg = srgb_u8_linear_lut[rgb.g & 0xFF]
+  let lb = srgb_u8_linear_lut[rgb.b & 0xFF]
+  let l = cbrt_inline(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+  let m = cbrt_inline(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+  let s = cbrt_inline(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+  #(
+    l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+    a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+  )
+}
+
+///|
+fn hex_to_rgb(hex : UInt32) -> RgbTriple {
+  #(
+    r = ((hex >> 16) & 0xFFU).reinterpret_as_int(),
+    g = ((hex >> 8) & 0xFFU).reinterpret_as_int(),
+    b = (hex & 0xFFU).reinterpret_as_int(),
+  )
+}
+
+///|
+fn index256_to_rgb(idx : Int32) -> RgbTriple {
+  let n = idx & 0xFF
+  if n < 16 {
+    hex_to_rgb(ansi16_rgb_table[n])
+  } else if n < 232 {
+    let i = n - 16
+    #(
+      r = ansi_cube_levels[i / 36],
+      g = ansi_cube_levels[i % 36 / 6],
+      b = ansi_cube_levels[i % 6],
+    )
+  } else {
+    let g = 8 + (n - 232) * 10
+    #(r = g, g~, b = g)
+  }
+}
+
+///|
+fn build_oklab_lut() -> FixedArray[Double] {
+  let lut = FixedArray::make(256 * 3, 0.0)
+  for i in 0..<256 {
+    let #(l~, a~, b~) = rgb_to_oklab(index256_to_rgb(i))
+    lut[i * 3] = l
+    lut[i * 3 + 1] = a
+    lut[i * 3 + 2] = b
+  }
+  lut
+}
+
+///|
+/// Precomputed OKLab coordinates `[L, a, b]` for all 256 xterm palette entries.
+let xterm256_oklab_lut : FixedArray[Double] = build_oklab_lut()
+
+///|
+fn oklab_dist_sq(idx : Int32) using (target : Oklab) -> Double {
+  let off = idx * 3
+  let dl = target.l - xterm256_oklab_lut[off]
+  let da = target.a - xterm256_oklab_lut[off + 1]
+  let db = target.b - xterm256_oklab_lut[off + 2]
+  dl * dl + da * da + db * db
+}
+
+///|
+fn quantize_rgb_to_256(rgb : RgbTriple) -> Byte {
+  given target : Oklab = rgb_to_oklab(rgb)
+  let nearest_lvl = (v : Int32) => {
+    let mut best = 0
+    let mut best_d = (v - ansi_cube_levels[0]).abs()
+    for i in 1..<6 {
+      let d = (v - ansi_cube_levels[i]).abs()
+      if d < best_d {
+        best_d = d
+        best = i
+      }
+    }
+    best
+  }
+  let ri = nearest_lvl(rgb.r)
+  let gi = nearest_lvl(rgb.g)
+  let bi = nearest_lvl(rgb.b)
+  let r_lo = if ri > 0 { ri - 1 } else { 0 }
+  let r_hi = if ri < 5 { ri + 1 } else { 5 }
+  let g_lo = if gi > 0 { gi - 1 } else { 0 }
+  let g_hi = if gi < 5 { gi + 1 } else { 5 }
+  let b_lo = if bi > 0 { bi - 1 } else { 0 }
+  let b_hi = if bi < 5 { bi + 1 } else { 5 }
+  let mut best_idx = 16 + ri * 36 + gi * 6 + bi
+  let mut best_dist = 1.0e30
+  for cr_i in r_lo..<=r_hi {
+    for cg_i in g_lo..<=g_hi {
+      for cb_i in b_lo..<=b_hi {
+        let cr = ansi_cube_levels[cr_i]
+        let cg = ansi_cube_levels[cg_i]
+        let cb = ansi_cube_levels[cb_i]
+        let idx = 16 + cr_i * 36 + cg_i * 6 + cb_i
+        if cr == rgb.r && cg == rgb.g && cb == rgb.b {
+          return idx.to_byte()
+        }
+        let dist = oklab_dist_sq(idx)
+        if dist < best_dist {
+          best_dist = dist
+          best_idx = idx
+        }
+      }
+    }
+  }
+  for i in 0..<24 {
+    let gray = 8 + i * 10
+    let idx = 232 + i
+    if gray == rgb.r && gray == rgb.g && gray == rgb.b {
+      return idx.to_byte()
+    }
+    let dist = oklab_dist_sq(idx)
+    if dist < best_dist {
+      best_dist = dist
+      best_idx = idx
+    }
+  }
+  best_idx.to_byte()
+}
+
+///|
+fn quantize_rgb_to_16(rgb : RgbTriple) -> Int32 {
+  given target : Oklab = rgb_to_oklab(rgb)
+  let mut best_idx = 0
+  let mut best_dist = 1.0e30
+  for i in 0..<16 {
+    let cand = hex_to_rgb(ansi16_rgb_table[i])
+    if cand.r == rgb.r && cand.g == rgb.g && cand.b == rgb.b {
+      return i
+    }
+    let dist = oklab_dist_sq(i)
+    if dist < best_dist {
+      best_dist = dist
+      best_idx = i
+    }
+  }
+  best_idx
+}
+
+///|
+/// Terminal color value supporting 16-color ANSI, 256-color indexed, and 24-bit RGB.
+#@gen.ansi_palette
+#derive(Debug, Eq)
+pub(all) enum AnsiColor {
+  Black
+  Red
+  Green
+  Yellow
+  Blue
+  Magenta
+  Cyan
+  White
+  BrightBlack
+  BrightRed
+  BrightGreen
+  BrightYellow
+  BrightBlue
+  BrightMagenta
+  BrightCyan
+  BrightWhite
+  Indexed(Byte)
+  Rgb(Byte, Byte, Byte)
+}
+
+///|
+/// Constructs a 24-bit RGB `AnsiColor` from `0xRRGGBB`.
+pub fn AnsiColor::from_hex(hex : UInt32) -> AnsiColor {
+  .Rgb(
+    ((hex >> 16) & 0xFFU).to_byte(),
+    ((hex >> 8) & 0xFFU).to_byte(),
+    (hex & 0xFFU).to_byte(),
+  )
+}
+
+///|
+/// Perceptually downgrades this color to fit `level` using OKLab distance.
+pub fn AnsiColor::downgrade(
+  self : AnsiColor,
+  level : ColorLevel,
+) -> AnsiColor? {
+  match level {
+    None => None
+    TrueColor => Some(self)
+    Ansi256 =>
+      match self {
+        Rgb(r, g, b) =>
+          Some(
+            Indexed(
+              quantize_rgb_to_256(
+                #(r = r.to_int(), g = g.to_int(), b = b.to_int()),
+              ),
+            ),
+          )
+        other => Some(other)
+      }
+    Basic16 =>
+      match self {
+        Indexed(n) => {
+          let rgb = index256_to_rgb(n.to_int())
+          Some(AnsiColor::from_ansi16(quantize_rgb_to_16(rgb)))
+        }
+        Rgb(r, g, b) =>
+          Some(
+            AnsiColor::from_ansi16(
+              quantize_rgb_to_16(
+                #(r = r.to_int(), g = g.to_int(), b = b.to_int()),
+              ),
+            ),
+          )
+        other => Some(other)
+      }
+  }
+}

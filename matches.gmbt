@@ -1,0 +1,451 @@
+///|
+/// Structured CLI parse error with optional tip and usage hint.
+#derive(Debug, Eq)
+pub(all) suberror ParseError {
+  ParseError(
+    message~ : String,
+    tip~ : String,
+    usage~ : String,
+    help_cmd~ : String,
+  )
+}
+
+///|
+/// Creates a structured `ParseError`.
+pub fn ParseError::new(
+  message : String,
+  tip~ : String = "",
+  usage~ : String = "",
+  help_cmd~ : String = "",
+) -> ParseError {
+  ParseError(message~, tip~, usage~, help_cmd~)
+}
+
+///|
+pub fn ParseError::message(self : ParseError) -> String {
+  let ParseError(message~, ..) = self
+  message
+}
+
+///|
+pub fn ParseError::tip(self : ParseError) -> String {
+  let ParseError(tip~, ..) = self
+  tip
+}
+
+///|
+pub fn ParseError::usage(self : ParseError) -> String {
+  let ParseError(usage~, ..) = self
+  usage
+}
+
+///|
+pub fn ParseError::help_cmd(self : ParseError) -> String {
+  let ParseError(help_cmd~, ..) = self
+  help_cmd
+}
+
+///|
+pub impl Show for ParseError with fn output(self, logger) {
+  logger.write_string(self.render())
+}
+
+///|
+pub extend ParseError with Show::{to_string}
+
+///|
+/// Renders this error message with optional ANSI styling.
+/// Single-quoted tokens in `message` are highlighted as invalid (yellow),
+/// single-quoted tokens in `tip` are highlighted as suggestions (green),
+/// and `usage` is styled with literal command path and placeholder args.
+pub fn ParseError::render(
+  self : ParseError,
+  theme~ : Theme = Theme::plain(),
+) -> String {
+  let ParseError(message~, tip~, usage~, help_cmd~) = self
+  let styled_msg = style_quoted_spans(message, s => theme.invalid(s))
+  let styled_tip = style_quoted_spans(tip, s => theme.ok(s))
+  let styled_usage = style_usage_plain(usage, theme)
+  render_error(styled_msg, theme, tip=styled_tip, usage=styled_usage, help_cmd~)
+}
+
+///|
+/// Result of parsing command-line arguments against a `Command`.
+#derive(Debug, Eq)
+pub(all) enum ParseOutcome {
+  Matched(Matches)
+  Help(Command)
+  Version(String)
+}
+
+///|
+/// Typed result returned by declarative `#@cli.args` parsers (`<Name>::parse_result`),
+/// keeping `--help` and `--version` exits distinct from `ParseError` failures.
+#derive(Debug, Eq)
+pub(all) enum ParseResult[T] {
+  Parsed(T)
+  Help(Command)
+  Version(String)
+}
+
+///|
+/// Origin of a resolved option or positional argument value.
+#derive(Debug, Eq)
+pub(all) enum ValueSource {
+  Cli
+  Env
+  Default
+}
+
+///|
+/// Parsed argument values for a matched command or subcommand chain.
+#@gen.typed_getters
+#derive(Debug, Eq)
+struct Matches {
+  command_path : String
+  usage : String
+  help_cmd : String
+  subcommand : String?
+  flags : Map[String, Int32]
+  values : Map[String, Array[String]]
+  opt_sources : Map[String, ValueSource]
+  named_args : Map[String, Array[String]]
+  arg_sources : Map[String, ValueSource]
+  positionals : Array[String]
+  remaining : Array[String]
+  child : Matches?
+}
+
+///|
+pub fn Matches::command_path(self : Matches) -> String {
+  self.command_path
+}
+
+///|
+pub fn Matches::usage(self : Matches) -> String {
+  self.usage
+}
+
+///|
+pub fn Matches::help_cmd(self : Matches) -> String {
+  self.help_cmd
+}
+
+///|
+pub fn Matches::subcommand(self : Matches) -> String? {
+  self.subcommand
+}
+
+///|
+pub fn Matches::child(self : Matches) -> Matches? {
+  self.child
+}
+
+///|
+pub fn Matches::positionals(self : Matches) -> Array[String] {
+  self.positionals.copy()
+}
+
+///|
+pub fn Matches::remaining(self : Matches) -> Array[String] {
+  self.remaining.copy()
+}
+
+///|
+pub fn Matches::has_flag(self : Matches, name : String) -> Bool {
+  self.flag_count(name) > 0
+}
+
+///|
+pub fn Matches::flag_count(self : Matches, name : String) -> Int32 {
+  self.flags.get(normalize_long(name)).unwrap_or(0)
+}
+
+///|
+/// Returns the boolean state of a flag if it was explicitly set via CLI or env,
+/// or `None` if it was not set. Distinguishes `--no-<flag>` / env `"0"` (`Some(false)`)
+/// from an unset flag (`None`).
+pub fn Matches::get_bool(self : Matches, name : String) -> Bool? {
+  self.flags.get(normalize_long(name)).map(c => c > 0)
+}
+
+///|
+/// Returns the source (`Cli`, `Env`, or `Default`) of an option value or flag.
+pub fn Matches::value_source(self : Matches, name : String) -> ValueSource? {
+  self.opt_sources.get(normalize_long(name))
+}
+
+///|
+/// Returns the source (`Cli`, `Env`, or `Default`) of a named positional argument.
+pub fn Matches::arg_source(self : Matches, name : String) -> ValueSource? {
+  self.arg_sources.get(name)
+}
+
+///|
+pub fn Matches::get_one(self : Matches, name : String) -> String? {
+  match self.values.get(normalize_long(name)) {
+    Some(vs) if !vs.is_empty() => Some(vs[vs.length() - 1])
+    _ => None
+  }
+}
+
+///|
+pub fn Matches::get_many(self : Matches, name : String) -> Array[String] {
+  match self.values.get(normalize_long(name)) {
+    Some(vs) => vs.copy()
+    None => []
+  }
+}
+
+///|
+pub fn Matches::arg(self : Matches, name : String) -> String? {
+  match self.named_args.get(name) {
+    Some(vs) if !vs.is_empty() => Some(vs[0])
+    _ => None
+  }
+}
+
+///|
+pub fn Matches::args(self : Matches, name : String) -> Array[String] {
+  match self.named_args.get(name) {
+    Some(vs) => vs.copy()
+    None => []
+  }
+}
+
+///|
+priv type SignPrefix = #(neg : Bool, start : Int32)
+
+///|
+fn parse_sign_prefix(s : String) -> SignPrefix? {
+  if s.is_empty() {
+    return None
+  }
+  let first = s.code_unit_at(0)
+  let prefix : SignPrefix = if first == '-' {
+    #(neg = true, start = 1)
+  } else if first == '+' {
+    #(neg = false, start = 1)
+  } else {
+    #(neg = false, start = 0)
+  }
+  if prefix.start >= s.length() {
+    None
+  } else {
+    Some(prefix)
+  }
+}
+
+///|
+fn parse_bounded_uint(s : String, start : Int32, limit : UInt64) -> UInt64? {
+  let limit_div10 = limit / 10UL
+  let limit_mod10 = limit % 10UL
+  let mut acc = 0UL
+  for i in start..<s.length() {
+    let ch = s.code_unit_at(i)
+    if ch >= '0' && ch <= '9' {
+      let digit = (ch.to_int() - '0'.to_int()).to_uint64()
+      if acc > limit_div10 || (acc == limit_div10 && digit > limit_mod10) {
+        return None
+      }
+      acc = acc * 10UL + digit
+    } else {
+      return None
+    }
+  }
+  Some(acc)
+}
+
+///|
+/// Parses a signed 32-bit decimal integer strictly with overflow checks.
+pub fn parse_i32(s : String) -> Int32? {
+  guard parse_sign_prefix(s) is Some(prefix) else { return None }
+  let #(neg~, start~) = prefix
+  let limit = if neg { 2147483648UL } else { 2147483647UL }
+  guard parse_bounded_uint(s, start, limit) is Some(acc) else { return None }
+  if neg {
+    if acc == 2147483648UL {
+      Some(-2147483648)
+    } else {
+      Some(-acc.to_int())
+    }
+  } else {
+    Some(acc.to_int())
+  }
+}
+
+///|
+/// Parses a signed 64-bit decimal integer strictly with overflow checks.
+pub fn parse_i64(s : String) -> Int64? {
+  guard parse_sign_prefix(s) is Some(prefix) else { return None }
+  let #(neg~, start~) = prefix
+  let limit = if neg { 9223372036854775808UL } else { 9223372036854775807UL }
+  guard parse_bounded_uint(s, start, limit) is Some(acc) else { return None }
+  if neg {
+    if acc == 9223372036854775808UL {
+      Some(-9223372036854775808L)
+    } else {
+      Some(-acc.reinterpret_as_int64())
+    }
+  } else {
+    Some(acc.reinterpret_as_int64())
+  }
+}
+
+///|
+let exact_pow10 : ReadOnlyArray[Double] = [
+  1.0,
+  1.0e1,
+  1.0e2,
+  1.0e3,
+  1.0e4,
+  1.0e5,
+  1.0e6,
+  1.0e7,
+  1.0e8,
+  1.0e9,
+  1.0e10,
+  1.0e11,
+  1.0e12,
+  1.0e13,
+  1.0e14,
+  1.0e15,
+  1.0e16,
+  1.0e17,
+  1.0e18,
+  1.0e19,
+  1.0e20,
+  1.0e21,
+  1.0e22,
+]
+
+///|
+/// Parses a finite floating-point number strictly (supports optional sign,
+/// decimal point, and scientific notation `e`/`E`; rejects `NaN`/`Infinity`).
+pub fn parse_double(s : String) -> Double? {
+  let trimmed = s.trim()
+  let n = trimmed.length()
+  if n == 0 {
+    return None
+  }
+  let mut neg = false
+  let mut i = 0
+  let c0 = trimmed.code_unit_at(0)
+  if c0 == '-' || c0 == '+' {
+    neg = c0 == '-'
+    i = 1
+  }
+  if i >= n {
+    return None
+  }
+  let mut sig = 0UL
+  let mut sig_digits = 0
+  let mut exp10 = 0
+  let mut seen_dot = false
+  let mut seen_digit = false
+  while i < n {
+    let ch = trimmed.code_unit_at(i)
+    if ch == '.' && !seen_dot {
+      seen_dot = true
+      i += 1
+    } else if ch >= '0' && ch <= '9' {
+      seen_digit = true
+      let d = ch.to_int() - '0'.to_int()
+      if !seen_dot {
+        if sig == 0UL && d == 0 {
+          ()
+        } else if sig_digits < 18 {
+          sig = sig * 10UL + d.to_uint64()
+          sig_digits += 1
+        } else {
+          if sig_digits == 18 {
+            if d >= 5 {
+              sig += 1UL
+            }
+            sig_digits = 19
+          }
+          if exp10 < 1000000 {
+            exp10 += 1
+          }
+        }
+      } else if sig == 0UL && d == 0 {
+        if exp10 > -1000000 {
+          exp10 -= 1
+        }
+      } else if sig_digits < 18 {
+        sig = sig * 10UL + d.to_uint64()
+        sig_digits += 1
+        if exp10 > -1000000 {
+          exp10 -= 1
+        }
+      } else if sig_digits == 18 {
+        if d >= 5 {
+          sig += 1UL
+        }
+        sig_digits = 19
+      }
+      i += 1
+    } else if ch == 'e' || ch == 'E' { break } else { return None }
+  }
+  if !seen_digit {
+    return None
+  }
+  if i < n {
+    i += 1
+    if i >= n {
+      return None
+    }
+    let mut exp_neg = false
+    let ec = trimmed.code_unit_at(i)
+    if ec == '-' || ec == '+' {
+      exp_neg = ec == '-'
+      i += 1
+    }
+    if i >= n {
+      return None
+    }
+    let mut parsed_exp = 0
+    while i < n {
+      let ch = trimmed.code_unit_at(i)
+      if ch >= '0' && ch <= '9' {
+        let d = ch.to_int() - '0'.to_int()
+        if parsed_exp < 1000000 {
+          parsed_exp = parsed_exp * 10 + d
+        }
+        i += 1
+      } else {
+        return None
+      }
+    }
+    exp10 += if exp_neg { -parsed_exp } else { parsed_exp }
+  }
+  if sig == 0UL {
+    return Some(if neg { -0.0 } else { 0.0 })
+  }
+  if exp10 > 310 {
+    return None
+  }
+  if exp10 < -350 {
+    return Some(if neg { -0.0 } else { 0.0 })
+  }
+  let mut v = sig.to_double()
+  if exp10 > 0 {
+    let mut rem = exp10
+    while rem > 22 {
+      v *= exact_pow10[22]
+      rem -= 22
+    }
+    v *= exact_pow10[rem]
+  } else if exp10 < 0 {
+    let mut rem = -exp10
+    while rem > 22 {
+      v /= exact_pow10[22]
+      rem -= 22
+    }
+    v /= exact_pow10[rem]
+  }
+  if v.is_nan() || v.is_inf() {
+    return None
+  }
+  Some(if neg { -v } else { v })
+}

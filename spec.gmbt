@@ -1,0 +1,503 @@
+///|
+/// Completion value hint for shell completion generators.
+#derive(Debug, Eq)
+pub(all) enum ValueHint {
+  Any
+  FilePath
+  DirPath
+  Executable
+}
+
+///|
+/// Parse-time value validator for options and positional arguments.
+#derive(Debug, Eq)
+pub(all) enum ValueParser {
+  Str
+  Bool
+  Int32
+  Int64
+  Double
+  NonEmpty
+  RangeI32(Int32, Int32)
+  RangeI64(Int64, Int64)
+}
+
+///|
+/// Group of options and/or positional arguments enforcing mutual exclusion
+/// or requiring at least one member to be supplied.
+#derive(Debug, Eq)
+pub struct ArgGroup {
+  name : String
+  args : Array[String]
+  required : Bool
+  multiple : Bool
+}
+
+///|
+pub fn ArgGroup::new(
+  name : String,
+  args~ : Array[String] = [],
+  required~ : Bool = false,
+  multiple~ : Bool = false,
+) -> ArgGroup {
+  { name, args, required, multiple, }
+}
+
+///|
+fn normalize_long(name : String) -> String {
+  if name.has_prefix("--") {
+    name
+  } else {
+    "--\{name}"
+  }
+}
+
+///|
+fn normalize_longs(names : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for name in names {
+    if !name.is_empty() {
+      out.push(normalize_long(name))
+    }
+  }
+  out
+}
+
+///|
+fn filter_non_empty(names : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for name in names {
+    if !name.is_empty() {
+      out.push(name)
+    }
+  }
+  out
+}
+
+///|
+fn normalize_short(short : String) -> String {
+  if short.is_empty() || short.has_prefix("-") {
+    short
+  } else {
+    "-\{short}"
+  }
+}
+
+///|
+/// Positional argument definition.
+#derive(Debug, Eq)
+pub struct Arg {
+  name : String
+  help : String
+  required : Bool
+  multiple : Bool
+  possible_values : Array[String]
+  default_val : String
+  value_hint : ValueHint
+  env_var : String
+  value_delimiter : String
+  hidden : Bool
+  conflicts_with : Array[String]
+  requires : Array[String]
+  allow_hyphen_values : Bool
+  value_parser : ValueParser
+  help_heading : String
+}
+
+///|
+pub fn Arg::new(
+  name : String,
+  help : String,
+  required~ : Bool = false,
+  multiple~ : Bool = false,
+  possible_values~ : Array[String] = [],
+  default_val~ : String = "",
+  value_hint~ : ValueHint = Any,
+  env_var~ : String = "",
+  value_delimiter~ : String = "",
+  hidden~ : Bool = false,
+  conflicts_with~ : Array[String] = [],
+  requires~ : Array[String] = [],
+  allow_hyphen_values~ : Bool = false,
+  value_parser~ : ValueParser = Str,
+  help_heading~ : String = "",
+) -> Arg {
+  {
+    name,
+    help,
+    required,
+    multiple,
+    possible_values,
+    default_val,
+    value_hint,
+    env_var,
+    value_delimiter,
+    hidden,
+    conflicts_with: filter_non_empty(conflicts_with),
+    requires: filter_non_empty(requires),
+    allow_hyphen_values,
+    value_parser,
+    help_heading,
+  }
+}
+
+///|
+/// Flag or value-taking option definition.
+#derive(Debug, Eq)
+pub struct Opt {
+  short : String
+  long : String
+  aliases : Array[String]
+  value_name : String
+  help : String
+  default_val : String
+  possible_values : Array[String]
+  env_var : String
+  required : Bool
+  multiple : Bool
+  overrides_self : Bool
+  value_delimiter : String
+  global : Bool
+  hidden : Bool
+  negatable : Bool
+  conflicts_with : Array[String]
+  requires : Array[String]
+  value_hint : ValueHint
+  allow_hyphen_values : Bool
+  default_missing_value : String?
+  value_parser : ValueParser
+  help_heading : String
+}
+
+///|
+/// Creates a boolean flag option. `name` accepts either `"debug"` or `"--debug"`;
+/// `short` accepts either `"d"` or `"-d"`.
+pub fn Opt::flag(
+  name : String,
+  help : String,
+  short~ : String = "",
+  aliases~ : Array[String] = [],
+  env_var~ : String = "",
+  global~ : Bool = false,
+  hidden~ : Bool = false,
+  negatable~ : Bool = false,
+  conflicts_with~ : Array[String] = [],
+  requires~ : Array[String] = [],
+  help_heading~ : String = "",
+) -> Opt {
+  {
+    short: normalize_short(short),
+    long: normalize_long(name),
+    aliases: normalize_longs(aliases),
+    value_name: "",
+    help,
+    default_val: "",
+    possible_values: [],
+    env_var,
+    required: false,
+    multiple: false,
+    overrides_self: false,
+    value_delimiter: "",
+    global,
+    hidden,
+    negatable,
+    conflicts_with: normalize_longs(conflicts_with),
+    requires: normalize_longs(requires),
+    value_hint: .Any,
+    allow_hyphen_values: false,
+    default_missing_value: None,
+    value_parser: .Str,
+    help_heading,
+  }
+}
+
+///|
+/// Creates an option that takes a value. `name` accepts either `"port"` or `"--port"`;
+/// `short` accepts either `"p"` or `"-p"`.
+pub fn Opt::value(
+  name : String,
+  help : String,
+  value_name : String,
+  short~ : String = "",
+  aliases~ : Array[String] = [],
+  default_val~ : String = "",
+  possible_values~ : Array[String] = [],
+  env_var~ : String = "",
+  required~ : Bool = false,
+  multiple~ : Bool = false,
+  overrides_self~ : Bool = false,
+  value_delimiter~ : String = "",
+  global~ : Bool = false,
+  hidden~ : Bool = false,
+  conflicts_with~ : Array[String] = [],
+  requires~ : Array[String] = [],
+  value_hint~ : ValueHint = Any,
+  allow_hyphen_values~ : Bool = false,
+  default_missing_value? : String,
+  value_parser~ : ValueParser = Str,
+  help_heading~ : String = "",
+) -> Opt {
+  {
+    short: normalize_short(short),
+    long: normalize_long(name),
+    aliases: normalize_longs(aliases),
+    value_name,
+    help,
+    default_val,
+    possible_values,
+    env_var,
+    required,
+    multiple,
+    overrides_self,
+    value_delimiter,
+    global,
+    hidden,
+    negatable: false,
+    conflicts_with: normalize_longs(conflicts_with),
+    requires: normalize_longs(requires),
+    value_hint,
+    allow_hyphen_values,
+    default_missing_value,
+    value_parser,
+    help_heading,
+  }
+}
+
+///|
+/// Returns `true` when this option takes a value argument.
+pub fn Opt::takes_value(self : Opt) -> Bool {
+  !self.value_name.is_empty()
+}
+
+///|
+/// Returns the auto-generated `--no-<name>` flag for a negatable boolean flag.
+pub fn Opt::negated_long(self : Opt) -> String? {
+  if self.negatable &&
+    !self.takes_value() &&
+    self.long.has_prefix("--") &&
+    !self.long.has_prefix("--no-") {
+    Some("--no-\{self.long.clamped_view(start=2).to_owned()}")
+  } else {
+    None
+  }
+}
+
+///|
+/// Declarative CLI command definition driving parsing, help, errors,
+/// shell completions, man pages, and Markdown docs.
+#derive(Debug, Eq)
+pub struct Command {
+  name : String
+  path : String
+  about : String
+  version : String
+  usage_args : String
+  aliases : Array[String]
+  args : Array[Arg]
+  options : Array[Opt]
+  groups : Array[ArgGroup]
+  subcommands : Array[Command]
+  examples : Array[(String, String)]
+  after_help : String
+  include_version : Bool
+  hidden : Bool
+  allow_negative_numbers : Bool
+  trailing_var_arg : Bool
+  subcommand_required : Bool
+  arg_required_else_help : Bool
+  disable_help_flag : Bool
+  disable_help_subcommand : Bool
+  subcommand_negates_reqs : Bool
+}
+
+///|
+pub fn Command::new(
+  name : String,
+  about : String,
+  path~ : String = "",
+  version~ : String = "",
+  usage_args~ : String = "",
+  aliases~ : Array[String] = [],
+  args~ : Array[Arg] = [],
+  options~ : Array[Opt] = [],
+  groups~ : Array[ArgGroup] = [],
+  subcommands~ : Array[Command] = [],
+  examples~ : Array[(String, String)] = [],
+  after_help~ : String = "",
+  include_version~ : Bool = false,
+  hidden~ : Bool = false,
+  allow_negative_numbers~ : Bool = false,
+  trailing_var_arg~ : Bool = false,
+  subcommand_required~ : Bool = false,
+  arg_required_else_help~ : Bool = false,
+  disable_help_flag~ : Bool = false,
+  disable_help_subcommand~ : Bool = false,
+  subcommand_negates_reqs~ : Bool = false,
+) -> Command {
+  let cmd_path = if path.is_empty() { name } else { path }
+  let norm_subs = subcommands.map(fn(sc) { normalize_sub_path(cmd_path, sc) })
+  {
+    name,
+    path: cmd_path,
+    about,
+    version,
+    usage_args,
+    aliases,
+    args,
+    options,
+    groups,
+    subcommands: norm_subs,
+    examples,
+    after_help,
+    include_version,
+    hidden,
+    allow_negative_numbers,
+    trailing_var_arg,
+    subcommand_required,
+    arg_required_else_help,
+    disable_help_flag,
+    disable_help_subcommand,
+    subcommand_negates_reqs,
+  }
+}
+
+///|
+/// Returns the plain usage line for `self`.
+pub fn Command::usage(self : Command) -> String {
+  format_usage_plain(self)
+}
+
+///|
+/// Returns a copy with `arg` appended.
+pub fn Command::arg(self : Command, arg : Arg) -> Command {
+  let next = self.args.copy()
+  next.push(arg)
+  { ..self, args: next, }
+}
+
+///|
+/// Returns a copy with `opt` appended.
+pub fn Command::opt(self : Command, opt : Opt) -> Command {
+  let next = self.options.copy()
+  next.push(opt)
+  { ..self, options: next, }
+}
+
+///|
+/// Returns a copy with `group` appended.
+pub fn Command::group(self : Command, group : ArgGroup) -> Command {
+  let next = self.groups.copy()
+  next.push(group)
+  { ..self, groups: next, }
+}
+
+///|
+/// Returns a copy with `sub` appended (normalizing `sub.path` under `self.path`).
+pub fn Command::subcommand(self : Command, sub : Command) -> Command {
+  let normalized = normalize_sub_path(self.path, sub)
+  let next = self.subcommands.copy()
+  next.push(normalized)
+  { ..self, subcommands: next, }
+}
+
+///|
+/// Returns a copy with an example `(command, note)` appended.
+pub fn Command::example(
+  self : Command,
+  cmd : String,
+  note~ : String = "",
+) -> Command {
+  let next = self.examples.copy()
+  next.push((cmd, note))
+  { ..self, examples: next, }
+}
+
+///|
+/// Returns a copy with footer help text displayed after options and examples.
+pub fn Command::after_help(self : Command, text : String) -> Command {
+  { ..self, after_help: text, }
+}
+
+///|
+fn normalize_sub_path(parent_path : String, sc : Command) -> Command {
+  let target_path = "\{parent_path} \{sc.name}"
+  let subcommands = sc.subcommands.map(
+    fn(child) { normalize_sub_path(target_path, child) },
+  )
+  { ..sc, path: target_path, subcommands, }
+}
+
+///|
+fn merge_global_opts(opts : Array[Opt], inherited : Array[Opt]) -> Array[Opt] {
+  if inherited.is_empty() {
+    return opts
+  }
+  let out = opts.copy()
+  for g in inherited {
+    let mut exists = false
+    for o in opts {
+      if o.long == g.long {
+        exists = true
+        break
+      }
+    }
+    if !exists {
+      out.push(g)
+    }
+  }
+  out
+}
+
+///|
+fn collect_global_opts(opts : Array[Opt]) -> Array[Opt] {
+  let out : Array[Opt] = []
+  for o in opts {
+    if o.global {
+      out.push(o)
+    }
+  }
+  out
+}
+
+///|
+/// Styling theme for help and error rendering.
+#@gen.theme_painters
+#derive(Debug, Eq)
+struct Theme {
+  level : @ansi.ColorLevel
+  header_style : @ansi.Style
+  literal_style : @ansi.Style
+  placeholder_style : @ansi.Style
+  dim_style : @ansi.Style
+  error_style : @ansi.Style
+  warn_style : @ansi.Style
+  ok_style : @ansi.Style
+  invalid_style : @ansi.Style
+  bold_style : @ansi.Style
+}
+
+///|
+pub fn Theme::plain() -> Theme {
+  Theme::from_level(.None)
+}
+
+///|
+pub fn Theme::from_level(level : @ansi.ColorLevel) -> Theme {
+  {
+    level,
+    header_style: @ansi.Style::new().bold().underline(),
+    literal_style: @ansi.Style::new().bold().fg(.Cyan),
+    placeholder_style: @ansi.Style::new().fg(.Cyan),
+    dim_style: @ansi.Style::new().dim(),
+    error_style: @ansi.Style::new().bold().fg(.Red),
+    warn_style: @ansi.Style::new().bold().fg(.Yellow),
+    ok_style: @ansi.Style::new().bold().fg(.Green),
+    invalid_style: @ansi.Style::new().fg(.Yellow),
+    bold_style: @ansi.Style::new().bold(),
+  }
+}
+
+///|
+pub fn Theme::default(enabled~ : Bool = true) -> Theme {
+  Theme::from_level(if enabled { .TrueColor } else { .None })
+}

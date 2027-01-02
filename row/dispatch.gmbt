@@ -1,0 +1,164 @@
+///|
+fn[V : @cli.ArgValue] add_positional_slot(
+  cmd : @cli.Command,
+  ctx : OptCtx,
+  idx : Int32,
+) -> @cli.Command {
+  #inline match CheckedCliField["positional", V] {
+    U? => ctx.pos_opt(cmd, idx, (None : U?))
+    Array[U] => ctx.pos_many(cmd, idx, (None : U?))
+    _ => ctx.pos_req(cmd, idx, (None : V?))
+  }
+}
+
+///|
+fn[Args : Tuple] add_positional_args(
+  cmd : @cli.Command,
+  ctx : OptCtx,
+  idx : Int32,
+) -> @cli.Command where All[Args, @cli.ArgValue] {
+  #inline match Args {
+    () => cmd
+    (H, ..Tail) =>
+      add_positional_args[Tail](
+        add_positional_slot[H](cmd, ctx, idx),
+        ctx,
+        idx + 1,
+      )
+  }
+}
+
+///|
+fn[V : @cli.ArgValue] extract_positional_slot(
+  r : MatchReader,
+  idx : Int32,
+) -> CheckedCliField["positional", V] raise @cli.ParseError {
+  #inline match CheckedCliField["positional", V] {
+    U? => r.pos_opt(idx)
+    Array[U] => r.pos_many(idx)
+    _ => r.pos_req(idx)
+  }
+}
+
+///|
+fn[Args : Tuple] extract_positional_tuple(
+  r : MatchReader,
+  idx : Int32,
+) -> Args raise @cli.ParseError where All[Args, @cli.ArgValue] {
+  #inline match Args {
+    () => ()
+    (H, ..Tail) => {
+      let h : H = extract_positional_slot[H](r, idx)
+      let tail : Tail = extract_positional_tuple[Tail](r, idx + 1)
+      @tuple.cons_head(h, tail)
+    }
+  }
+}
+
+///|
+/// Builds a positional `@cli.Command` whose arguments correspond 1:1 to the
+/// parameter tuple `Args` of a typed handler function.
+#graft.monomorph
+pub fn[Args : Tuple] command_for_args(
+  name : String,
+  about~ : String = "",
+  env_prefix~ : String = "",
+  bind_env~ : Bool = false,
+) -> @cli.Command where All[Args, @cli.ArgValue] {
+  let ctx = OptCtx::new(env_prefix~, bind_env~)
+  add_positional_args[Args](@cli.Command::new(name, about), ctx, 0)
+}
+
+///|
+/// Parses positional CLI arguments in `argv` directly into the parameter tuple
+/// `Args` and invokes a plain multi-parameter MoonBit function `handler` via
+/// `Fn[Args, Out]` + `@tuple.call_tupled` with zero manual unpacking.
+#graft.monomorph
+pub fn[Args : Tuple, Out] run_with(
+  argv : Array[String],
+  handler : Fn[Args, Out],
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> Out raise @cli.ParseError where All[Args, @cli.ArgValue] {
+  let cmd = command_for_args[Args](
+    name,
+    about~,
+    env_prefix~,
+    bind_env=env is Some(_),
+  )
+  let args : Args = parse_cmd_matched(
+    cmd,
+    argv,
+    env?,
+    r => { extract_positional_tuple[Args](r, 0) },
+  )
+  @tuple.call_tupled(handler, args)
+}
+
+///|
+/// Parses named CLI options/flags according to `NamedTuple` schema `R` and
+/// dispatches their values directly into a plain multi-parameter MoonBit
+/// function `handler : Fn[RowArgs[R], Out]` without manual field unpacking.
+#graft.monomorph
+pub fn[R : NamedTuple, Out] run_with_named(
+  argv : Array[String],
+  handler : Fn[RowArgs[R], Out],
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> Out raise @cli.ParseError where All[R, @cli.ArgValue] {
+  let row : R = parse_row[R](argv, name~, about~, env?, env_prefix~)
+  let args : RowArgs[R] = row_to_args[R](row)
+  @tuple.call_tupled(handler, args)
+}
+
+///|
+fn[R : NamedTuple] row_to_args(r : R) -> RowArgs[R] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(r)
+      @tuple.cons_head(v, row_to_args[Rest](rest))
+    }
+  }
+}
+
+///|
+/// Parses `argv` into accessible `pub(all) struct` `T` and invokes `handler(parsed)`.
+#graft.monomorph
+pub fn[T, Out] run_with_struct(
+  argv : Array[String],
+  handler : (T) -> Out,
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> Out raise @cli.ParseError where All[FromStruct[T], @cli.ArgValue] {
+  handler(parse_struct[T](argv, name~, about~, env?, env_prefix~))
+}
+
+///|
+/// Parses `argv` into accessible `pub(all) struct` `T`, projects its fields via
+/// `FromStruct[T]`, and dispatches directly into a plain multi-parameter
+/// MoonBit function `handler : Fn[RowArgs[FromStruct[T]], Out]`.
+#graft.monomorph
+pub fn[T, Out] run_with_struct_fields(
+  argv : Array[String],
+  handler : Fn[RowArgs[FromStruct[T]], Out],
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> Out raise @cli.ParseError where All[FromStruct[T], @cli.ArgValue] {
+  #inline match FromStruct[T] {
+    R : NamedTuple =>
+      run_with_named[R, Out](argv, handler, name~, about~, env?, env_prefix~)
+    _ =>
+      @graft.compile_error!(
+        "run_with_struct_fields requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}

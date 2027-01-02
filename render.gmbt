@@ -1,0 +1,927 @@
+///|
+const TAB : String = "  "
+
+///|
+const TAB_WIDTH : Int32 = 2
+
+///|
+const NEXT_LINE_INDENT : String = "        "
+
+///|
+const NEXT_LINE_TOTAL : Int32 = 10
+
+///|
+const DEFAULT_TERM_WIDTH : Int32 = 100
+
+///|
+const UNLIMITED_WIDTH : Int32 = 2147483647
+
+///|
+priv type HelpRow = #(
+  left_styled : String,
+  left_vis : Int32,
+  desc : String,
+  meta_parts : Array[String],
+)
+
+///|
+priv type OptLeft = #(styled : String, vis : Int32)
+
+///|
+priv type StyledWord = #(
+  raw : String,
+  trimmed : String,
+  width : Int32,
+  trail_width : Int32,
+)
+
+///|
+fn resolve_render_width(term_width : Int32, max_term_width : Int32) -> Int32 {
+  let base = if term_width == 0 {
+    UNLIMITED_WIDTH
+  } else if term_width < 0 { DEFAULT_TERM_WIDTH } else { term_width }
+  if max_term_width > 0 && base > max_term_width {
+    max_term_width
+  } else {
+    base
+  }
+}
+
+///|
+fn codepoint_display_width(c : Int32) -> Int32 {
+  if c < 0x20 || (c >= 0x7F && c < 0xA0) {
+    0
+  } else if (c >= 0x0300 && c <= 0x036F) ||
+    (c >= 0x1AB0 && c <= 0x1AFF) ||
+    (c >= 0x1DC0 && c <= 0x1DFF) ||
+    (c >= 0x200B && c <= 0x200F) ||
+    (c >= 0x20D0 && c <= 0x20FF) ||
+    (c >= 0xFE00 && c <= 0xFE0F) ||
+    (c >= 0xFE20 && c <= 0xFE2F) ||
+    (c >= 0xE0100 && c <= 0xE01EF) {
+    0
+  } else if (c >= 0x1100 && c <= 0x115F) ||
+    c == 0x2329 ||
+    c == 0x232A ||
+    (c >= 0x2E80 && c <= 0x303E) ||
+    (c >= 0x3040 && c <= 0xA4CF) ||
+    (c >= 0xAC00 && c <= 0xD7A3) ||
+    (c >= 0xF900 && c <= 0xFAFF) ||
+    (c >= 0xFE10 && c <= 0xFE19) ||
+    (c >= 0xFE30 && c <= 0xFE6F) ||
+    (c >= 0xFF00 && c <= 0xFF60) ||
+    (c >= 0xFFE0 && c <= 0xFFE6) ||
+    (c >= 0x1F300 && c <= 0x1FAFF) ||
+    (c >= 0x20000 && c <= 0x3FFFD) {
+    2
+  } else {
+    1
+  }
+}
+
+///|
+fn display_width(text : String) -> Int32 {
+  let plain = @ansi.strip_ansi(text)
+  let mut w = 0
+  for ch in plain {
+    w += codepoint_display_width(ch.to_int())
+  }
+  w
+}
+
+///|
+fn scan_ansi_escape_end(s : String, start : Int32) -> Int32 {
+  let n = s.length()
+  let mut i = start + 1
+  if i >= n {
+    return n
+  }
+  let c1 = s.code_unit_at(i).to_int()
+  if c1 == 0x5B {
+    // CSI: ESC [ ... final(0x40..=0x7E)
+    i += 1
+    while i < n {
+      let c = s.code_unit_at(i).to_int()
+      i += 1
+      if c >= 0x40 && c <= 0x7E {
+        return i
+      }
+    }
+    return n
+  } else if c1 == 0x5D || c1 == 0x50 || c1 == 0x5F || c1 == 0x58 || c1 == 0x5E {
+    // String sequences (OSC, DCS, APC, SOS, PM): end on BEL or ST (ESC \)
+    i += 1
+    while i < n {
+      let c = s.code_unit_at(i).to_int()
+      if c == 0x07 {
+        return i + 1
+      }
+      if c == 0x1B && i + 1 < n && s.code_unit_at(i + 1).to_int() == 0x5C {
+        return i + 2
+      }
+      i += 1
+    }
+    return n
+  } else {
+    // Optional intermediate bytes (0x20..=0x2F) followed by final byte
+    while i < n {
+      let c = s.code_unit_at(i).to_int()
+      i += 1
+      if c < 0x20 || c > 0x2F {
+        return i
+      }
+    }
+    return n
+  }
+}
+
+///|
+/// Tokenizes a single physical line into styled words preserving ANSI escapes
+/// and attaching trailing ASCII spaces to each word.
+fn tokenize_styled_words(line : String) -> Array[StyledWord] {
+  let words : Array[StyledWord] = []
+  let n = line.length()
+  if n == 0 {
+    return words
+  }
+  let raw_buf = StringBuilder()
+  let trimmed_buf = StringBuilder()
+  let trail_buf = StringBuilder()
+  let mut word_w = 0
+  let mut trail_w = 0
+  let mut in_ws = false
+  let mut has_token = false
+  let mut i = 0
+  while i < n {
+    let cu = line.code_unit_at(i).to_int()
+    if cu == 0x1B {
+      let end = scan_ansi_escape_end(line, i)
+      let esc = line.clamped_view(start=i, end~)
+      if in_ws {
+        words.push(
+          #(
+            raw = raw_buf.to_string(),
+            trimmed = trimmed_buf.to_string(),
+            width = word_w,
+            trail_width = trail_w,
+          ),
+        )
+        raw_buf.reset()
+        trimmed_buf.reset()
+        trail_buf.reset()
+        word_w = 0
+        trail_w = 0
+        in_ws = false
+      }
+      raw_buf.write_view(esc)
+      trimmed_buf.write_view(esc)
+      has_token = true
+      i = end
+      continue
+    }
+    if cu == 0x20 {
+      in_ws = true
+      raw_buf.write_char(' ')
+      trail_buf.write_char(' ')
+      trail_w += 1
+      has_token = true
+      i += 1
+      continue
+    }
+    if in_ws {
+      words.push(
+        #(
+          raw = raw_buf.to_string(),
+          trimmed = trimmed_buf.to_string(),
+          width = word_w,
+          trail_width = trail_w,
+        ),
+      )
+      raw_buf.reset()
+      trimmed_buf.reset()
+      trail_buf.reset()
+      word_w = 0
+      trail_w = 0
+      in_ws = false
+    }
+    let mut step = 1
+    let mut cp = cu
+    if cu >= 0xD800 && cu <= 0xDBFF && i + 1 < n {
+      let lo = line.code_unit_at(i + 1).to_int()
+      if lo >= 0xDC00 && lo <= 0xDFFF {
+        cp = 0x10000 + ((cu - 0xD800) << 10) + (lo - 0xDC00)
+        step = 2
+      }
+    }
+    let slice = line.clamped_view(start=i, end=i + step)
+    raw_buf.write_view(slice)
+    trimmed_buf.write_view(slice)
+    word_w += codepoint_display_width(cp)
+    has_token = true
+    i += step
+  }
+  if has_token {
+    words.push(
+      #(
+        raw = raw_buf.to_string(),
+        trimmed = trimmed_buf.to_string(),
+        width = word_w,
+        trail_width = trail_w,
+      ),
+    )
+  }
+  words
+}
+
+///|
+/// ANSI-preserving greedy line wrapper.
+fn wrap_styled(text : String, hard_width : Int32) -> String {
+  if hard_width >= UNLIMITED_WIDTH || text.is_empty() {
+    return text
+  }
+  let out_lines : Array[String] = []
+  for raw_line in text.split("\n") {
+    let line = raw_line.to_owned()
+    let words = tokenize_styled_words(line)
+    if words.is_empty() {
+      out_lines.push("")
+      continue
+    }
+    let first = words[0]
+    let indentation = if first.width == 0 && first.trail_width > 0 {
+      first.raw
+    } else {
+      ""
+    }
+    let indent_w = display_width(indentation)
+    out_lines.push(wrap_line_words(words, hard_width, indentation, indent_w))
+  }
+  out_lines.join("\n")
+}
+
+///|
+fn wrap_line_words(
+  words : Array[StyledWord],
+  hard_width : Int32,
+  indentation : String,
+  indent_w : Int32,
+) -> String {
+  let out : Array[String] = []
+  let mut line_w = 0
+  let mut first_word = true
+  for i in 0..<words.length() {
+    let w = words[i]
+    if first_word && w.width > 0 {
+      // Never wrap the first non-whitespace word.
+      first_word = false
+    } else if line_w + w.width > hard_width {
+      if i > 0 {
+        let prev = words[i - 1]
+        out[out.length() - 1] = prev.trimmed
+      }
+      line_w = 0
+      out.push("\n")
+      if !indentation.is_empty() {
+        out.push(indentation)
+        line_w = indent_w
+      }
+    }
+    out.push(w.raw)
+    line_w += w.width + w.trail_width
+  }
+  out.join("")
+}
+
+///|
+fn indent_continuation(text : String, trailing_indent : String) -> String {
+  if trailing_indent.is_empty() || !text.contains("\n") {
+    return text
+  }
+  let sb = StringBuilder()
+  let mut first = true
+  for part in text.split("\n") {
+    let line = part.to_owned()
+    if !first {
+      sb.write_char('\n')
+      if !line.is_empty() {
+        sb.write_string(trailing_indent)
+      }
+    }
+    sb.write_string(line)
+    first = false
+  }
+  sb.to_string()
+}
+
+///|
+fn pad_spaces(n : Int32) -> String {
+  if n <= 0 {
+    return ""
+  }
+  let sb = StringBuilder()
+  for _ in 0..<n {
+    sb.write_char(' ')
+  }
+  sb.to_string()
+}
+
+///|
+fn opt_display_long(opt : Opt) -> String {
+  if opt.negated_long() is Some(_) {
+    "--[no-]\{opt.long.clamped_view(start=2).to_owned()}"
+  } else {
+    opt.long
+  }
+}
+
+///|
+fn format_arg_token(a : Arg) -> String {
+  let suffix = if a.multiple { "..." } else { "" }
+  if a.required {
+    "<\{a.name}>\{suffix}"
+  } else {
+    "[\{a.name}]\{suffix}"
+  }
+}
+
+///|
+fn format_usage_args(spec : Command) -> String {
+  if !spec.usage_args.is_empty() {
+    return spec.usage_args
+  }
+  let parts : Array[String] = []
+  if spec.options.iter().any(o => !o.hidden) {
+    parts.push("[OPTIONS]")
+  }
+  if spec.subcommands.iter().any(sc => !sc.hidden) {
+    parts.push(if spec.subcommand_required { "<COMMAND>" } else { "[COMMAND]" })
+  }
+  for a in spec.args {
+    if !a.hidden {
+      parts.push(format_arg_token(a))
+    }
+  }
+  parts.join(" ")
+}
+
+///|
+fn format_usage_plain(spec : Command) -> String {
+  let args = format_usage_args(spec)
+  if args.is_empty() {
+    spec.path
+  } else {
+    "\{spec.path} \{args}"
+  }
+}
+
+///|
+/// Formats metadata tags in order: env, default, aliases, possible values.
+fn format_help_meta_parts(meta : ManMeta) -> Array[String] {
+  let #(default_val~, possible_values~, env_var~, aliases~) = meta
+  let parts : Array[String] = []
+  if !env_var.is_empty() {
+    parts.push("[env: \{env_var}]")
+  }
+  if !default_val.is_empty() {
+    parts.push("[default: \{default_val}]")
+  }
+  if !aliases.is_empty() {
+    parts.push("[aliases: \{aliases.join(", ")}]")
+  }
+  if !possible_values.is_empty() {
+    parts.push("[possible values: \{possible_values.join(", ")}]")
+  }
+  parts
+}
+
+///|
+/// Formats option switches:
+/// long-only options always reserve the 4-space `SHORT_SIZE` column so `--long`
+/// flags align consistently under `-x, --long` across all sections.
+fn format_opt_left(opt : Opt) using (theme : Theme) -> OptLeft {
+  let sb = StringBuilder()
+  let mut vis = 0
+  if !opt.short.is_empty() {
+    sb.write_string(theme.literal(opt.short))
+    vis += display_width(opt.short)
+  } else if !opt.long.is_empty() {
+    sb.write_string("    ")
+    vis += 4
+  }
+  if !opt.long.is_empty() {
+    if !opt.short.is_empty() {
+      sb.write_string(", ")
+      vis += 2
+    }
+    let shown_long = opt_display_long(opt)
+    sb.write_string(theme.literal(shown_long))
+    vis += display_width(shown_long)
+  }
+  if !opt.value_name.is_empty() {
+    sb.write_char(' ')
+    sb.write_string(theme.placeholder(opt.value_name))
+    vis += 1 + display_width(opt.value_name)
+  }
+  #(styled = sb.to_string(), vis~)
+}
+
+///|
+fn format_spec_vals(meta_parts : Array[String], use_long : Bool) using (
+  theme : Theme,
+) -> String {
+  if meta_parts.is_empty() {
+    return ""
+  }
+  let styled_parts : Array[String] = []
+  for part in meta_parts {
+    styled_parts.push(theme.dim(part))
+  }
+  let sep = if use_long { "\n" } else { " " }
+  styled_parts.join(sep)
+}
+
+///|
+fn section_longest(rows : Array[HelpRow]) -> Int32 {
+  let mut longest = 2
+  for row in rows {
+    if row.left_vis > longest {
+      longest = row.left_vis
+    }
+  }
+  longest
+}
+
+///|
+/// Checks whether rows exceed the 40% width threshold and should wrap help text
+/// onto the next line.
+fn section_will_wrap(
+  rows : Array[HelpRow],
+  longest : Int32,
+  term_w : Int32,
+  is_subcommand : Bool,
+  use_long : Bool,
+  force_next_line : Bool,
+) -> Bool {
+  if force_next_line {
+    return true
+  }
+  if use_long && !is_subcommand {
+    return true
+  }
+  if term_w >= UNLIMITED_WIDTH {
+    return false
+  }
+  let taken = longest + TAB_WIDTH * 2
+  if taken * 100 <= term_w * 40 {
+    return false
+  }
+  for row in rows {
+    let spec_plain = row.meta_parts.join(" ")
+    let h_w = display_width(row.desc) + display_width(spec_plain)
+    if taken >= term_w || h_w > term_w - taken {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn render_aligned_rows(
+  rows : Array[HelpRow],
+  term_w : Int32,
+  is_subcommand~ : Bool,
+  use_long~ : Bool,
+  force_next_line~ : Bool,
+) using (sb : StringBuilder, theme : Theme) -> Unit {
+  let longest = section_longest(rows)
+  let next_line_help = section_will_wrap(
+    rows,
+    longest,
+    term_w,
+    is_subcommand,
+    use_long,
+    force_next_line,
+  )
+  let long_opts = use_long && !is_subcommand
+  let spaces = if next_line_help {
+    NEXT_LINE_TOTAL
+  } else {
+    longest + TAB_WIDTH * 2
+  }
+  let trailing_indent = pad_spaces(spaces)
+  let avail = if term_w >= UNLIMITED_WIDTH {
+    UNLIMITED_WIDTH
+  } else if term_w > spaces { term_w - spaces } else { 0 }
+  for i in 0..<rows.length() {
+    if i > 0 && next_line_help && long_opts {
+      sb.write_char('\n')
+    }
+    let #(left_styled~, left_vis~, desc~, meta_parts~) = rows[i]
+    let spec_vals = format_spec_vals(meta_parts, long_opts)
+    let has_desc = !desc.is_empty()
+    let has_spec = !spec_vals.is_empty()
+    let has_any_help = has_desc || has_spec
+
+    sb.write_string(TAB)
+    sb.write_string(left_styled)
+    if !has_any_help {
+      sb.write_char('\n')
+      continue
+    }
+    if next_line_help {
+      sb.write_char('\n')
+      sb.write_string(TAB)
+      sb.write_string(NEXT_LINE_INDENT)
+    } else {
+      sb.write_string(pad_spaces(longest + TAB_WIDTH - left_vis))
+    }
+
+    if long_opts {
+      if has_desc {
+        let wrapped_desc = indent_continuation(
+          wrap_styled(desc, avail),
+          trailing_indent,
+        )
+        sb.write_string(wrapped_desc)
+      }
+      if has_spec {
+        if has_desc {
+          sb.write_string("\n\n")
+          sb.write_string(trailing_indent)
+        }
+        let wrapped_spec = indent_continuation(
+          wrap_styled(spec_vals, avail),
+          trailing_indent,
+        )
+        sb.write_string(wrapped_spec)
+      }
+    } else {
+      let combined = if has_desc && has_spec {
+        "\{desc} \{spec_vals}"
+      } else if has_desc { desc } else { spec_vals }
+      let wrapped = indent_continuation(
+        wrap_styled(combined, avail),
+        trailing_indent,
+      )
+      sb.write_string(wrapped)
+    }
+    sb.write_char('\n')
+  }
+}
+
+///|
+fn write_help_section(
+  heading : String,
+  rows : Array[HelpRow],
+  term_w : Int32,
+  is_subcommand~ : Bool,
+  use_long~ : Bool,
+  force_next_line~ : Bool,
+) using (sb : StringBuilder, theme : Theme) -> Unit {
+  if !rows.is_empty() {
+    sb.write_char('\n')
+    sb.write_string(theme.header(heading))
+    sb.write_char('\n')
+    render_aligned_rows(
+      rows,
+      term_w,
+      is_subcommand~,
+      use_long~,
+      force_next_line~,
+    )
+  }
+}
+
+///|
+fn build_opt_rows(opts : Array[Opt]) using (theme : Theme) -> Array[HelpRow] {
+  let rows : Array[HelpRow] = []
+  for o in opts {
+    let #(styled~, vis~) = format_opt_left(o)
+    let meta_parts = format_help_meta_parts(
+      #(
+        default_val = o.default_val,
+        possible_values = o.possible_values,
+        env_var = o.env_var,
+        aliases = o.aliases,
+      ),
+    )
+    rows.push(
+      #(left_styled = styled, left_vis = vis, desc = o.help, meta_parts~),
+    )
+  }
+  rows
+}
+
+///|
+fn normalize_heading(h : String) -> String {
+  let trimmed = h.trim().to_owned()
+  if trimmed.has_suffix(":") {
+    trimmed
+  } else {
+    "\{trimmed}:"
+  }
+}
+
+///|
+fn[T] push_headed_item(
+  order : Array[String],
+  buckets : Map[String, Array[T]],
+  heading : String,
+  item : T,
+) -> Unit {
+  let key = normalize_heading(heading)
+  match buckets.get(key) {
+    Some(arr) => arr.push(item)
+    None => {
+      order.push(key)
+      buckets[key] = [item]
+    }
+  }
+}
+
+///|
+/// Renders a styled `Usage:` command line (without the `Usage:` prefix).
+pub fn render_usage_line(
+  path : String,
+  usage_args : String,
+  theme : Theme,
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string(theme.literal(path))
+  if !usage_args.is_empty() {
+    sb.write_char(' ')
+    sb.write_string(theme.placeholder(usage_args))
+  }
+  sb.to_string()
+}
+
+///|
+/// Renders help text for `self` with ANSI-preserving word wrapping,
+/// per-section column alignment, automatic 40% `next_line_help` switching, and
+/// optional ANSI styling.
+///
+/// `term_width = 0` disables wrapping;
+/// `max_term_width > 0` caps the effective width.
+pub fn Command::render_help(
+  self : Command,
+  theme~ : Theme = Theme::plain(),
+  term_width~ : Int32 = 100,
+  max_term_width~ : Int32 = 0,
+  long_help~ : Bool = false,
+  next_line_help~ : Bool = false,
+) -> String {
+  let term_w = resolve_render_width(term_width, max_term_width)
+  given sb : StringBuilder = StringBuilder()
+  given active_theme : Theme = theme
+  if !self.about.is_empty() {
+    sb.write_string(wrap_styled(self.about, term_w))
+    sb.write_string("\n\n")
+  }
+  let usage_args = format_usage_args(self)
+  sb.write_string(active_theme.header("Usage:"))
+  sb.write_char(' ')
+  sb.write_string(render_usage_line(self.path, usage_args, active_theme))
+  sb.write_char('\n')
+
+  let sub_rows : Array[HelpRow] = []
+  let arg_rows : Array[HelpRow] = []
+  let opt_items : Array[Opt] = []
+  let custom_arg_order : Array[String] = []
+  let custom_arg_buckets : Map[String, Array[HelpRow]] = Map([])
+  let custom_opt_order : Array[String] = []
+  let custom_opt_buckets : Map[String, Array[Opt]] = Map([])
+
+  for sc in self.subcommands {
+    if sc.hidden {
+      continue
+    }
+    let meta_parts = if sc.aliases.is_empty() {
+      []
+    } else {
+      ["[aliases: \{sc.aliases.join(", ")}]"]
+    }
+    sub_rows.push(
+      #(
+        left_styled = active_theme.literal(sc.name),
+        left_vis = display_width(sc.name),
+        desc = sc.about,
+        meta_parts~,
+      ),
+    )
+  }
+
+  for a in self.args {
+    if a.hidden {
+      continue
+    }
+    let token = format_arg_token(a)
+    let meta_parts = format_help_meta_parts(
+      #(
+        default_val = a.default_val,
+        possible_values = a.possible_values,
+        env_var = a.env_var,
+        aliases = [],
+      ),
+    )
+    let row : HelpRow = #(
+      left_styled = active_theme.placeholder(token),
+      left_vis = display_width(token),
+      desc = a.help,
+      meta_parts~,
+    )
+    if a.help_heading.trim().is_empty() {
+      arg_rows.push(row)
+    } else {
+      push_headed_item(
+        custom_arg_order,
+        custom_arg_buckets,
+        a.help_heading,
+        row,
+      )
+    }
+  }
+
+  let all_opts = all_opts_with_builtins(self)
+  for o in all_opts {
+    if o.help_heading.trim().is_empty() {
+      opt_items.push(o)
+    } else {
+      push_headed_item(custom_opt_order, custom_opt_buckets, o.help_heading, o)
+    }
+  }
+
+  write_help_section(
+    "Commands:",
+    sub_rows,
+    term_w,
+    is_subcommand=true,
+    use_long=long_help,
+    force_next_line=next_line_help,
+  )
+  write_help_section(
+    "Arguments:",
+    arg_rows,
+    term_w,
+    is_subcommand=false,
+    use_long=long_help,
+    force_next_line=next_line_help,
+  )
+  for heading in custom_arg_order {
+    if custom_arg_buckets.get(heading) is Some(rows) {
+      write_help_section(
+        heading,
+        rows,
+        term_w,
+        is_subcommand=false,
+        use_long=long_help,
+        force_next_line=next_line_help,
+      )
+    }
+  }
+  write_help_section(
+    "Options:",
+    build_opt_rows(opt_items),
+    term_w,
+    is_subcommand=false,
+    use_long=long_help,
+    force_next_line=next_line_help,
+  )
+  for heading in custom_opt_order {
+    if custom_opt_buckets.get(heading) is Some(opts) {
+      write_help_section(
+        heading,
+        build_opt_rows(opts),
+        term_w,
+        is_subcommand=false,
+        use_long=long_help,
+        force_next_line=next_line_help,
+      )
+    }
+  }
+  if !self.examples.is_empty() {
+    sb.write_char('\n')
+    sb.write_string(active_theme.header("Examples:"))
+    sb.write_char('\n')
+    for ex in self.examples {
+      let (cmd, note) = ex
+      sb.write_string(TAB)
+      sb.write_string(active_theme.literal(cmd))
+      if !note.is_empty() {
+        sb.write_string(TAB)
+        sb.write_string(active_theme.dim("# \{note}"))
+      }
+      sb.write_char('\n')
+    }
+  }
+  if !self.after_help.is_empty() {
+    sb.write_char('\n')
+    sb.write_string(wrap_styled(self.after_help, term_w))
+    sb.write_char('\n')
+  }
+  let out = sb.to_string()
+  if out.has_suffix("\n") {
+    out.clamped_view(start=0, end=out.length() - 1).to_owned()
+  } else {
+    out
+  }
+}
+
+///|
+fn style_quoted_spans(text : String, paint : (String) -> String) -> String {
+  if text.contains("\u{1b}[") {
+    return text
+  }
+  let sb = StringBuilder()
+  let n = text.length()
+  let mut i = 0
+  let mut plain_start = 0
+  while i < n {
+    if text.code_unit_at(i) == '\'' {
+      let mut j = i + 1
+      while j < n && text.code_unit_at(j) != '\'' {
+        j += 1
+      }
+      let prev_ok = i == 0 ||
+        text.code_unit_at(i - 1) == ' ' ||
+        text.code_unit_at(i - 1) == '(' ||
+        text.code_unit_at(i - 1) == '[' ||
+        text.code_unit_at(i - 1) == ':' ||
+        text.code_unit_at(i - 1) == '\n'
+      if j < n && j > i + 1 && prev_ok {
+        if plain_start < i {
+          sb.write_view(text.clamped_view(start=plain_start, end=i))
+        }
+        sb.write_char('\'')
+        sb.write_string(paint(text.clamped_view(start=i + 1, end=j).to_owned()))
+        sb.write_char('\'')
+        i = j + 1
+        plain_start = i
+        continue
+      }
+    }
+    i += 1
+  }
+  if plain_start < n {
+    sb.write_view(text.clamped_view(start=plain_start, end=n))
+  }
+  sb.to_string()
+}
+
+///|
+fn style_usage_plain(usage : String, theme : Theme) -> String {
+  if usage.is_empty() || usage.contains("\u{1b}[") {
+    return usage
+  }
+  let n = usage.length()
+  let mut split_at = n
+  for i in 0..<n {
+    if usage.code_unit_at(i) == ' ' &&
+      i + 1 < n &&
+      (usage.code_unit_at(i + 1) == '[' || usage.code_unit_at(i + 1) == '<') {
+      split_at = i
+      break
+    }
+  }
+  if split_at >= n {
+    render_usage_line(usage, "", theme)
+  } else {
+    render_usage_line(
+      usage.clamped_view(start=0, end=split_at).to_owned(),
+      usage.clamped_view(start=split_at + 1).to_owned(),
+      theme,
+    )
+  }
+}
+
+///|
+/// Renders a formatted CLI error message.
+pub fn render_error(
+  message : String,
+  theme : Theme,
+  tip~ : String = "",
+  usage~ : String = "",
+  help_cmd~ : String = "",
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string(theme.error("error:"))
+  sb.write_char(' ')
+  sb.write_string(message)
+  if !tip.is_empty() {
+    sb.write_string("\n\n  ")
+    sb.write_string(theme.ok("tip:"))
+    sb.write_char(' ')
+    sb.write_string(tip)
+  }
+  if !usage.is_empty() {
+    sb.write_string("\n\n")
+    sb.write_string(theme.header("Usage:"))
+    sb.write_char(' ')
+    sb.write_string(usage)
+  }
+  if !help_cmd.is_empty() {
+    sb.write_string("\n\nFor more information, try '")
+    sb.write_string(theme.literal(help_cmd))
+    sb.write_string("'.")
+  }
+  sb.to_string()
+}

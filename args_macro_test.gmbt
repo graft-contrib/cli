@@ -1,0 +1,73 @@
+///|
+#@cli.args(name="greeter", about="Greet a user", version="1.0.0", pkg="@cli.")
+#derive(Eq, Debug)
+struct GreeterArgs {
+  #@cli.opt(short="n", long="repeat", default="1", help="Repeat count")
+  repeat : Int
+  #@cli.flag(short="l", long="loud", help="Shout greeting")
+  loud : Bool
+  #@cli.arg(help="Person to greet", required=true)
+  target : String
+}
+
+///|
+test "args_macro(bb): external @cli.* consumer codegen works end-to-end" {
+  let g = GreeterArgs::parse(["-l", "-n", "3", "world"])
+  assert_eq(g, { repeat: 3, loud: true, target: "world", })
+
+  let cmd = GreeterArgs::command()
+  assert_true(cmd.render_help().contains("Greet a user"))
+  guard cmd.parse(["ada"]) is Matched(m) else {
+    fail("expected Matched")
+  }
+  assert_eq(
+    GreeterArgs::from_matches(m),
+    { repeat: 1, loud: false, target: "ada", },
+  )
+  assert_true(
+    GreeterArgs::parse_result(["--version"]) is Version("greeter 1.0.0"),
+  )
+  assert_true(GreeterArgs::parse_result(["--help"]) is Help(_))
+  let expected : @cli.ParseResult[GreeterArgs] = .Parsed(
+    { repeat: 1, loud: false, target: "ada", },
+  )
+  assert_eq(GreeterArgs::parse_result(["ada"]), expected)
+}
+
+///|
+#@cli.args(name="deploy", about="Deploy service", pkg="@cli.")
+#derive(Eq, Debug)
+struct DeployArgs {
+  #@cli.opt(
+    short="c",
+    default="auto",
+    default_missing_value="always",
+    possible_values="auto,always,never",
+    help="Color mode",
+    help_heading="Output"
+  )
+  color : String
+  #@cli.opt(short="p", value_delimiter=",", help="Target ports")
+  ports : Array[Int]
+  #@cli.flag(hidden=true, help="Internal trace")
+  trace : Bool
+}
+
+///|
+test "args_macro(bb): possible_values, default_missing_value, value_delimiter, hidden, and Array[Int]" {
+  let d = DeployArgs::parse(["--color", "-p", "80,443", "--trace"])
+  assert_eq(d, { color: "always", ports: [80, 443], trace: true, })
+
+  let help = DeployArgs::command().render_help()
+  assert_true(help.contains("Output:"))
+  assert_true(help.contains("auto, always, never"))
+  assert_false(help.contains("--trace"))
+
+  let mut bad_port = false
+  try {
+    ignore(DeployArgs::parse(["-p", "80,bad"]))
+  } catch {
+    err => bad_port = err.message().contains("invalid integer")
+  }
+  assert_true(bad_port)
+}

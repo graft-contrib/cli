@@ -1,0 +1,133 @@
+///|
+/// Terminal color activation policy.
+#derive(Debug, Eq)
+pub(all) enum ColorMode {
+  Auto
+  Always
+  Never
+}
+
+///|
+/// Detected or requested terminal color depth.
+#derive(Debug, Eq)
+pub(all) enum ColorLevel {
+  None
+  Basic16
+  Ansi256
+  TrueColor
+}
+
+///|
+priv type ColorEnv = #(
+  colorterm : String?,
+  term : String?,
+  wt_session : String?,
+)
+
+///|
+/// Returns `true` when ANSI color output is enabled for this level.
+pub fn ColorLevel::is_enabled(self : ColorLevel) -> Bool {
+  self != .None
+}
+
+///|
+/// Parses `auto`, `always`, or `never` (case-insensitive, trimmed).
+pub fn ColorMode::parse(raw : String) -> ColorMode? {
+  match raw.trim().to_lower() {
+    "auto" => Some(Auto)
+    "always" => Some(Always)
+    "never" => Some(Never)
+    _ => None
+  }
+}
+
+///|
+fn detect_term_color_level() using (env : ColorEnv) -> ColorLevel {
+  let #(colorterm~, term~, wt_session~) = env
+  let ct = colorterm.unwrap_or("").trim().to_lower()
+  let t = term.unwrap_or("").trim().to_lower()
+  if ct == "truecolor" || ct == "24bit" {
+    .TrueColor
+  } else if wt_session is Some(ws) && !ws.trim().is_empty() {
+    .TrueColor
+  } else if t.contains("-direct") || t == "direct" {
+    .TrueColor
+  } else if t.contains("256color") { .Ansi256 } else { .Basic16 }
+}
+
+///|
+fn resolve_auto_level(
+  is_tty : Bool,
+  no_color : String?,
+  force_color : String?,
+  clicolor : String?,
+  clicolor_force : String?,
+  ci : String?,
+) using (env : ColorEnv) -> ColorLevel {
+  if no_color is Some(v) && !v.is_empty() {
+    return None
+  }
+  if force_color is Some(v) {
+    match v.trim().to_lower() {
+      "0" | "false" => return None
+      "1" => return Basic16
+      "2" => return Ansi256
+      "3" => return TrueColor
+      "" => ()
+      _ => return detect_term_color_level()
+    }
+  }
+  if clicolor_force is Some(v) {
+    let cf = v.trim()
+    if !cf.is_empty() && cf != "0" {
+      return detect_term_color_level()
+    }
+  }
+  if clicolor is Some(v) && v.trim() == "0" {
+    return None
+  }
+  if env.term is Some(t) && t.trim().to_lower() == "dumb" {
+    return None
+  }
+  if !is_tty {
+    if ci is Some(v) {
+      let c = v.trim().to_lower()
+      if !c.is_empty() && c != "0" && c != "false" {
+        return detect_term_color_level()
+      }
+    }
+    return None
+  }
+  detect_term_color_level()
+}
+
+///|
+/// Resolves terminal `ColorLevel` honoring `ColorMode`, `NO_COLOR`, `FORCE_COLOR`,
+/// `CLICOLOR`, `CLICOLOR_FORCE`, `CI`, `WT_SESSION`, `COLORTERM`, and `TERM`.
+pub fn resolve_color_level(
+  mode : ColorMode,
+  is_tty : Bool,
+  no_color? : String,
+  force_color? : String,
+  clicolor? : String,
+  clicolor_force? : String,
+  colorterm? : String,
+  term? : String,
+  ci? : String,
+  wt_session? : String,
+) -> ColorLevel {
+  given env : ColorEnv = #(colorterm~, term~, wt_session~)
+  match mode {
+    Never => .None
+    Always => detect_term_color_level()
+    Auto =>
+      resolve_auto_level(
+        is_tty,
+        no_color,
+        force_color,
+        clicolor,
+        clicolor_force,
+        ci,
+      )
+  }
+}

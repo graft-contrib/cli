@@ -1,0 +1,904 @@
+///|
+priv enum LongOptMatch {
+  MatchedOpt(Opt)
+  NegatedFlag(Opt)
+}
+
+///|
+priv type DiagCtx = #(spec : Command, active_opts : Array[Opt])
+
+///|
+priv type ActiveState = #(
+  flags : Map[String, Int32],
+  opt_sources : Map[String, ValueSource],
+  arg_sources : Map[String, ValueSource],
+  child : Matches?,
+)
+
+///|
+fn find_opt_long(opts : Array[Opt], long : String) -> Opt? {
+  for o in opts {
+    if o.long == long || o.aliases.contains(long) {
+      return Some(o)
+    }
+  }
+  None
+}
+
+///|
+fn find_opt_long_match(opts : Array[Opt], long : String) -> LongOptMatch? {
+  for o in opts {
+    if o.long == long || o.aliases.contains(long) {
+      return Some(MatchedOpt(o))
+    }
+  }
+  for o in opts {
+    if o.negated_long() == Some(long) {
+      return Some(NegatedFlag(o))
+    }
+  }
+  None
+}
+
+///|
+fn find_opt_short(opts : Array[Opt], short : String) -> Opt? {
+  for o in opts {
+    if o.short == short {
+      return Some(o)
+    }
+  }
+  None
+}
+
+///|
+fn find_subcmd(spec : Command, tok : String) -> Command? {
+  for sc in spec.subcommands {
+    if sc.name == tok || sc.aliases.contains(tok) {
+      return Some(normalize_sub_path(spec.path, sc))
+    }
+  }
+  None
+}
+
+///|
+fn has_builtin_help_long(spec : Command, opts : Array[Opt]) -> Bool {
+  !spec.disable_help_flag && find_opt_long_match(opts, "--help") is None
+}
+
+///|
+fn has_builtin_help_short(spec : Command, opts : Array[Opt]) -> Bool {
+  has_builtin_help_long(spec, opts) && find_opt_short(opts, "-h") is None
+}
+
+///|
+fn has_builtin_version_long(spec : Command, opts : Array[Opt]) -> Bool {
+  spec.include_version && find_opt_long_match(opts, "--version") is None
+}
+
+///|
+fn has_builtin_version_short(spec : Command, opts : Array[Opt]) -> Bool {
+  has_builtin_version_long(spec, opts) && find_opt_short(opts, "-V") is None
+}
+
+///|
+fn all_opts_with_builtins(spec : Command) -> Array[Opt] {
+  let opts = spec.options.filter(o => !o.hidden)
+  if has_builtin_help_long(spec, spec.options) {
+    let short = if has_builtin_help_short(spec, spec.options) {
+      "-h"
+    } else {
+      ""
+    }
+    opts.push(Opt::flag("--help", "Print help", short~))
+  }
+  if has_builtin_version_long(spec, spec.options) {
+    let short = if has_builtin_version_short(spec, spec.options) {
+      "-V"
+    } else {
+      ""
+    }
+    opts.push(Opt::flag("--version", "Print version", short~))
+  }
+  opts
+}
+
+///|
+fn help_cmd_for(spec : Command) -> String {
+  if spec.disable_help_flag &&
+    find_opt_long_match(spec.options, "--help") is None {
+    ""
+  } else {
+    "\{spec.path} --help"
+  }
+}
+
+///|
+fn is_builtin_help_subcmd(spec : Command) -> Bool {
+  !spec.disable_help_subcommand &&
+  !spec.subcommands.is_empty() &&
+  find_subcmd(spec, "help") is None
+}
+
+///|
+fn all_long_opt_candidates() using (ctx : DiagCtx) -> Array[String] {
+  let #(spec~, active_opts~) = ctx
+  let cands : Array[String] = []
+  for o in active_opts {
+    if o.hidden {
+      continue
+    }
+    cands.push(o.long)
+    for al in o.aliases {
+      if !cands.contains(al) {
+        cands.push(al)
+      }
+    }
+    if o.negated_long() is Some(neg) && !cands.contains(neg) {
+      cands.push(neg)
+    }
+  }
+  if has_builtin_help_long(spec, active_opts) && !cands.contains("--help") {
+    cands.push("--help")
+  }
+  if has_builtin_version_long(spec, active_opts) &&
+    !cands.contains("--version") {
+    cands.push("--version")
+  }
+  cands
+}
+
+///|
+fn visible_subcommand_names(spec : Command) -> Array[String] {
+  let names : Array[String] = []
+  for sc in spec.subcommands {
+    if !sc.hidden {
+      names.push(sc.name)
+    }
+  }
+  names
+}
+
+///|
+fn format_possible_values_tip(
+  val : String,
+  possible : Array[String],
+) -> String {
+  let matches = suggest_many(val, possible, max_results=2)
+  let pv = "[possible values: \{possible.join(", ")}]"
+  match matches.length() {
+    0 => pv
+    1 => "did you mean '\{matches[0]}'? \{pv}"
+    _ => "did you mean '\{matches[0]}' or '\{matches[1]}'? \{pv}"
+  }
+}
+
+///|
+fn format_similar_list(
+  singular : String,
+  plural : String,
+  matches : Array[String],
+) -> String {
+  match matches.length() {
+    0 => ""
+    1 => "\{singular}: '\{matches[0]}'"
+    _ => "\{plural}: " + matches.map(s => "'\{s}'").join(", ")
+  }
+}
+
+///|
+fn find_subcommands_with_long_opt(
+  spec : Command,
+  long_name : String,
+) -> Array[String] {
+  let out : Array[String] = []
+  for sc in spec.subcommands {
+    if sc.hidden {
+      continue
+    }
+    let visible_opts = sc.options.filter(o => !o.hidden)
+    if find_opt_long_match(visible_opts, long_name) is Some(_) {
+      out.push(sc.name)
+    }
+  }
+  out
+}
+
+///|
+fn find_close_subcommand_long_opt(spec : Command, long_name : String) -> #(
+  sub : String,
+  opt_long : String,
+)? {
+  for sc in spec.subcommands {
+    if sc.hidden {
+      continue
+    }
+    let cands : Array[String] = []
+    for o in sc.options {
+      if o.hidden {
+        continue
+      }
+      cands.push(o.long)
+      for al in o.aliases {
+        cands.push(al)
+      }
+      if o.negated_long() is Some(neg) {
+        cands.push(neg)
+      }
+    }
+    if suggest_many(long_name, cands, max_results=1) is [best, ..] {
+      return Some(#(sub = sc.name, opt_long = best))
+    }
+  }
+  None
+}
+
+///|
+fn find_subcommands_with_short_opt(
+  spec : Command,
+  short_name : String,
+) -> Array[String] {
+  let out : Array[String] = []
+  for sc in spec.subcommands {
+    if sc.hidden {
+      continue
+    }
+    let visible_opts = sc.options.filter(o => !o.hidden)
+    if find_opt_short(visible_opts, short_name) is Some(_) {
+      out.push(sc.name)
+    }
+  }
+  out
+}
+
+///|
+fn format_subcommand_opt_tip(
+  spec_path : String,
+  opt_tok : String,
+  subs : Array[String],
+) -> String {
+  if subs.length() == 1 {
+    "'\{opt_tok}' is an option for subcommand '\{subs[0]}' (try: '\{spec_path} \{subs[0]} \{opt_tok} ...')"
+  } else {
+    let shown : Array[String] = []
+    let limit = if subs.length() > 4 { 4 } else { subs.length() }
+    for i in 0..<limit {
+      shown.push(subs[i])
+    }
+    "'\{opt_tok}' is an option for subcommands: \{shown.join(", ")} (try: '\{spec_path} \{subs[0]} \{opt_tok} ...')"
+  }
+}
+
+///|
+fn unknown_long_opt_error(name : String) using (ctx : DiagCtx) -> ParseError {
+  let #(spec~, active_opts~) = ctx
+  let cands = all_long_opt_candidates()
+  let matches = suggest_many(name, cands, max_results=3)
+  let mut tip = format_similar_list(
+    "a similar argument exists",
+    "some similar arguments exist",
+    matches,
+  )
+  if tip.is_empty() && !spec.subcommands.is_empty() {
+    let exact_subs = find_subcommands_with_long_opt(spec, name)
+    if !exact_subs.is_empty() {
+      tip = format_subcommand_opt_tip(spec.path, name, exact_subs)
+    } else if find_close_subcommand_long_opt(spec, name) is Some(hit) {
+      let #(sub~, opt_long~) = hit
+      tip = "did you mean '\{spec.path} \{sub} \{opt_long}'?"
+    }
+  }
+  if tip.is_empty() && !spec.args.is_empty() {
+    tip = "to pass '\{name}' as a value, use '-- \{name}'"
+  }
+  if tip.is_empty() {
+    let visible_longs : Array[String] = []
+    for o in active_opts {
+      if !o.hidden {
+        visible_longs.push(o.long)
+      }
+    }
+    if !visible_longs.is_empty() && visible_longs.length() <= 6 {
+      tip = "available options: " + visible_longs.join(", ")
+    }
+  }
+  ParseError(
+    message="unexpected argument '\{name}' found",
+    tip~,
+    usage=format_usage_plain(spec),
+    help_cmd=help_cmd_for(spec),
+  )
+}
+
+///|
+fn flip_ascii_case(ch : Char) -> Char? {
+  if ch >= 'a' && ch <= 'z' {
+    Some((ch.to_int() - 32).unsafe_to_char())
+  } else if ch >= 'A' && ch <= 'Z' {
+    Some((ch.to_int() + 32).unsafe_to_char())
+  } else {
+    None
+  }
+}
+
+///|
+fn unknown_short_opt_error(tok : String, failing_char : Char) using (
+  ctx : DiagCtx,
+) -> ParseError {
+  let #(spec~, active_opts~) = ctx
+  let sc = "-\{failing_char}"
+  let long_cands = all_long_opt_candidates()
+  if !spec.allow_negative_numbers &&
+    is_negative_number_token(tok) &&
+    !spec.args.is_empty() {
+    return ParseError(
+      message="unexpected argument '\{tok}' found",
+      tip="to pass '\{tok}' as a value, use '-- \{tok}'",
+      usage=format_usage_plain(spec),
+      help_cmd=help_cmd_for(spec),
+    )
+  }
+  if tok.length() > 2 {
+    let raw_base = match tok.find("=") {
+      Some(eq) => tok.clamped_view(start=0, end=eq).to_owned()
+      None => tok
+    }
+    let as_long = "-\{raw_base}"
+    if long_cands.contains(as_long) {
+      return ParseError(
+        message="unexpected argument '\{tok}' found",
+        tip="a similar argument exists: '\{as_long}' (did you forget a leading '-'?)",
+        usage=format_usage_plain(spec),
+        help_cmd=help_cmd_for(spec),
+      )
+    }
+    let matches = suggest_many(as_long, long_cands, max_results=3)
+    if !matches.is_empty() {
+      let tip = format_similar_list(
+        "a similar argument exists",
+        "some similar arguments exist",
+        matches,
+      )
+      return ParseError(
+        message="unexpected argument '\{tok}' found",
+        tip~,
+        usage=format_usage_plain(spec),
+        help_cmd=help_cmd_for(spec),
+      )
+    }
+    if !spec.subcommands.is_empty() {
+      let exact_subs = find_subcommands_with_long_opt(spec, as_long)
+      if !exact_subs.is_empty() {
+        return ParseError(
+          message="unexpected argument '\{tok}' found",
+          tip=format_subcommand_opt_tip(spec.path, as_long, exact_subs),
+          usage=format_usage_plain(spec),
+          help_cmd=help_cmd_for(spec),
+        )
+      }
+    }
+  }
+  let mut tip = ""
+  if flip_ascii_case(failing_char) is Some(alt_ch) {
+    let alt_short = "-\{alt_ch}"
+    if alt_short == "-h" && has_builtin_help_short(spec, active_opts) {
+      tip = "a similar argument exists: '-h' (--help)"
+    } else if alt_short == "-V" &&
+      has_builtin_version_short(spec, active_opts) {
+      tip = "a similar argument exists: '-V' (--version)"
+    } else if find_opt_short(active_opts, alt_short) is Some(alt_opt) &&
+      !alt_opt.hidden {
+      tip = "a similar argument exists: '\{alt_short}' (\{alt_opt.long})"
+    }
+  }
+  if tip.is_empty() && !spec.subcommands.is_empty() {
+    let exact_subs = find_subcommands_with_short_opt(spec, sc)
+    if !exact_subs.is_empty() {
+      tip = format_subcommand_opt_tip(spec.path, sc, exact_subs)
+    } else if flip_ascii_case(failing_char) is Some(alt_ch) {
+      let alt_short = "-\{alt_ch}"
+      let alt_subs = find_subcommands_with_short_opt(spec, alt_short)
+      if !alt_subs.is_empty() {
+        tip = format_subcommand_opt_tip(spec.path, alt_short, alt_subs)
+      }
+    }
+  }
+  if tip.is_empty() {
+    let ch_low = "\{failing_char}".to_lower()
+    let prefix = "--\{ch_low}"
+    let pref_opts : Array[String] = []
+    for o in active_opts {
+      if !o.hidden && o.long.to_lower().has_prefix(prefix) {
+        pref_opts.push(o.long)
+        if pref_opts.length() >= 3 {
+          break
+        }
+      }
+    }
+    if !pref_opts.is_empty() {
+      let joined = pref_opts.map(s => "'\{s}'").join(", ")
+      tip = "no short flag '\{sc}'; did you mean \{joined}?"
+    }
+  }
+  if tip.is_empty() && !spec.args.is_empty() {
+    tip = "to pass '\{tok}' as a value, use '-- \{tok}'"
+  }
+  ParseError(
+    message="unexpected argument '\{sc}' found",
+    tip~,
+    usage=format_usage_plain(spec),
+    help_cmd=help_cmd_for(spec),
+  )
+}
+
+///|
+fn unrecognized_subcommand_error(spec : Command, tok : String) -> ParseError {
+  let cands : Array[String] = []
+  let visible_names : Array[String] = []
+  for sc in spec.subcommands {
+    if sc.hidden {
+      continue
+    }
+    visible_names.push(sc.name)
+    cands.push(sc.name)
+    for al in sc.aliases {
+      cands.push(al)
+    }
+  }
+  let matches = suggest_many(tok, cands, max_results=3)
+  let mut tip = format_similar_list(
+    "a similar subcommand exists",
+    "some similar subcommands exist",
+    matches,
+  )
+  if tip.is_empty() {
+    let as_opt = "--\{tok}"
+    if (as_opt == "--help" && has_builtin_help_long(spec, spec.options)) ||
+      (as_opt == "--version" && has_builtin_version_long(spec, spec.options)) ||
+      find_opt_long(spec.options, as_opt) is Some(_) {
+      tip = "did you mean the option '\{as_opt}'?"
+    } else if !visible_names.is_empty() && visible_names.length() <= 12 {
+      tip = "available subcommands: \{visible_names.join(", ")}"
+    }
+  }
+  ParseError(
+    message="unrecognized subcommand '\{tok}'",
+    tip~,
+    usage=format_usage_plain(spec),
+    help_cmd=help_cmd_for(spec),
+  )
+}
+
+///|
+fn validate_possible_values(
+  label : String,
+  val : String,
+  possible : Array[String],
+  spec : Command,
+) -> ParseError? {
+  if possible.is_empty() || possible.contains(val) {
+    return None
+  }
+  let tip = format_possible_values_tip(val, possible)
+  Some(
+    ParseError(
+      message="invalid value '\{val}' for '\{label}'",
+      tip~,
+      usage=format_usage_plain(spec),
+      help_cmd=help_cmd_for(spec),
+    ),
+  )
+}
+
+///|
+fn validate_value_parser(
+  label : String,
+  val : String,
+  vp : ValueParser,
+  spec : Command,
+) -> ParseError? {
+  let usage = format_usage_plain(spec)
+  let help_cmd = help_cmd_for(spec)
+  match vp {
+    Str => None
+    NonEmpty =>
+      if val.is_empty() {
+        Some(
+          ParseError(
+            message="value for '\{label}' cannot be empty",
+            tip="",
+            usage~,
+            help_cmd~,
+          ),
+        )
+      } else {
+        None
+      }
+    Bool =>
+      match val.trim().to_lower() {
+        "true" | "false" | "1" | "0" | "yes" | "no" | "on" | "off" => None
+        _ =>
+          Some(
+            ParseError(
+              message="invalid boolean '\{val}' for '\{label}'",
+              tip="[possible values: true, false]",
+              usage~,
+              help_cmd~,
+            ),
+          )
+      }
+    Int32 =>
+      match parse_i32(val) {
+        Some(_) => None
+        None =>
+          Some(
+            ParseError(
+              message="invalid integer '\{val}' for '\{label}'",
+              tip="",
+              usage~,
+              help_cmd~,
+            ),
+          )
+      }
+    Int64 =>
+      match parse_i64(val) {
+        Some(_) => None
+        None =>
+          Some(
+            ParseError(
+              message="invalid integer '\{val}' for '\{label}'",
+              tip="",
+              usage~,
+              help_cmd~,
+            ),
+          )
+      }
+    Double =>
+      match parse_double(val) {
+        Some(_) => None
+        None =>
+          Some(
+            ParseError(
+              message="invalid number '\{val}' for '\{label}'",
+              tip="",
+              usage~,
+              help_cmd~,
+            ),
+          )
+      }
+    RangeI32(lo, hi) =>
+      match parse_i32(val) {
+        None =>
+          Some(
+            ParseError(
+              message="invalid integer '\{val}' for '\{label}'",
+              tip="expected an integer in \{lo}..=\{hi}",
+              usage~,
+              help_cmd~,
+            ),
+          )
+        Some(v) =>
+          if v < lo || v > hi {
+            Some(
+              ParseError(
+                message="value '\{val}' for '\{label}' is out of range",
+                tip="expected an integer in \{lo}..=\{hi}",
+                usage~,
+                help_cmd~,
+              ),
+            )
+          } else {
+            None
+          }
+      }
+    RangeI64(lo, hi) =>
+      match parse_i64(val) {
+        None =>
+          Some(
+            ParseError(
+              message="invalid integer '\{val}' for '\{label}'",
+              tip="expected an integer in \{lo}..=\{hi}",
+              usage~,
+              help_cmd~,
+            ),
+          )
+        Some(v) =>
+          if v < lo || v > hi {
+            Some(
+              ParseError(
+                message="value '\{val}' for '\{label}' is out of range",
+                tip="expected an integer in \{lo}..=\{hi}",
+                usage~,
+                help_cmd~,
+              ),
+            )
+          } else {
+            None
+          }
+      }
+  }
+}
+
+///|
+fn missing_opt_value_error(opt : Opt, spec : Command) -> ParseError {
+  let tip = if !opt.possible_values.is_empty() {
+    "[possible values: \{opt.possible_values.join(", ")}]"
+  } else if !opt.help.is_empty() {
+    "\{opt.long} \{opt.value_name}: \{opt.help}"
+  } else {
+    ""
+  }
+  ParseError(
+    message="a value is required for '\{opt.long} \{opt.value_name}' but none was supplied",
+    tip~,
+    usage=format_usage_plain(spec),
+    help_cmd=help_cmd_for(spec),
+  )
+}
+
+///|
+fn is_arg_active(
+  name : String,
+  arg_sources : Map[String, ValueSource],
+) -> Bool {
+  match arg_sources.get(name) {
+    Some(Cli | Env) => true
+    _ => false
+  }
+}
+
+///|
+fn is_key_active_in_matches(m : Matches, raw_key : String) -> Bool {
+  let norm = normalize_long(raw_key)
+  let opt_active = match m.opt_sources.get(norm) {
+    Some(Cli | Env) =>
+      match m.flags.get(norm) {
+        Some(c) => c > 0
+        None => true
+      }
+    _ => m.flags.get(norm).unwrap_or(0) > 0
+  }
+  if opt_active {
+    return true
+  }
+  let arg_name = if raw_key.has_prefix("--") {
+    raw_key.clamped_view(start=2).to_owned()
+  } else {
+    raw_key
+  }
+  if is_arg_active(arg_name, m.arg_sources) {
+    return true
+  }
+  match m.child {
+    Some(next) => is_key_active_in_matches(next, raw_key)
+    None => false
+  }
+}
+
+///|
+fn has_positional_arg(spec : Command, name : String) -> Bool {
+  for a in spec.args {
+    if a.name == name {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn ref_display_label(ref_name : String) using (ctx : DiagCtx) -> String {
+  let #(spec~, active_opts~) = ctx
+  if !ref_name.has_prefix("-") && has_positional_arg(spec, ref_name) {
+    return "<\{ref_name}>"
+  }
+  let norm = normalize_long(ref_name)
+  if find_opt_long(active_opts, norm) is Some(o) {
+    return o.long
+  }
+  if ref_name.has_prefix("--") {
+    let bare = ref_name.clamped_view(start=2).to_owned()
+    if has_positional_arg(spec, bare) {
+      return "<\{bare}>"
+    }
+  }
+  norm
+}
+
+///|
+fn is_ref_active(ref_name : String) using (
+  ctx : DiagCtx,
+  state : ActiveState,
+) -> Bool {
+  let #(spec~, active_opts~) = ctx
+  let #(flags~, opt_sources~, arg_sources~, child~) = state
+  if !ref_name.has_prefix("-") && has_positional_arg(spec, ref_name) {
+    if is_arg_active(ref_name, arg_sources) {
+      return true
+    }
+  }
+  let norm = normalize_long(ref_name)
+  if is_opt_active(norm, active_opts, flags, opt_sources) {
+    return true
+  }
+  if find_opt_long(active_opts, norm) is None && ref_name.has_prefix("--") {
+    let bare = ref_name.clamped_view(start=2).to_owned()
+    if has_positional_arg(spec, bare) && is_arg_active(bare, arg_sources) {
+      return true
+    }
+  }
+  match child {
+    Some(m) => is_key_active_in_matches(m, ref_name)
+    None => false
+  }
+}
+
+///|
+fn validate_constraints() using (
+  ctx : DiagCtx,
+  state : ActiveState,
+) -> ParseError? {
+  let #(spec~, active_opts~) = ctx
+  let #(flags~, opt_sources~, arg_sources~, ..) = state
+  let usage = format_usage_plain(spec)
+  let help_cmd = help_cmd_for(spec)
+  for opt in active_opts {
+    if !is_opt_active(opt.long, active_opts, flags, opt_sources) {
+      continue
+    }
+    for c in opt.conflicts_with {
+      if c != opt.long && is_ref_active(c) {
+        let clabel = ref_display_label(c)
+        return Some(
+          ParseError(
+            message="the argument '\{opt.long}' cannot be used with '\{clabel}'",
+            tip="remove either '\{opt.long}' or '\{clabel}'",
+            usage~,
+            help_cmd~,
+          ),
+        )
+      }
+    }
+    let missing : Array[String] = []
+    for r in opt.requires {
+      if r != opt.long && !is_ref_active(r) {
+        missing.push(ref_display_label(r))
+      }
+    }
+    if missing.length() == 1 {
+      let r = missing[0]
+      return Some(
+        ParseError(
+          message="the argument '\{opt.long}' requires '\{r}'",
+          tip="pass '\{r}' together with '\{opt.long}'",
+          usage~,
+          help_cmd~,
+        ),
+      )
+    } else if missing.length() > 1 {
+      let list = missing.map(s => "'\{s}'").join(", ")
+      return Some(
+        ParseError(
+          message="the argument '\{opt.long}' requires: \{list}",
+          tip="",
+          usage~,
+          help_cmd~,
+        ),
+      )
+    }
+  }
+  for a in spec.args {
+    if !is_arg_active(a.name, arg_sources) {
+      continue
+    }
+    let alabel = "<\{a.name}>"
+    for c in a.conflicts_with {
+      if c != a.name && is_ref_active(c) {
+        let clabel = ref_display_label(c)
+        return Some(
+          ParseError(
+            message="the argument '\{alabel}' cannot be used with '\{clabel}'",
+            tip="remove either '\{alabel}' or '\{clabel}'",
+            usage~,
+            help_cmd~,
+          ),
+        )
+      }
+    }
+    let missing : Array[String] = []
+    for r in a.requires {
+      if r != a.name && !is_ref_active(r) {
+        missing.push(ref_display_label(r))
+      }
+    }
+    if missing.length() == 1 {
+      let r = missing[0]
+      return Some(
+        ParseError(
+          message="the argument '\{alabel}' requires '\{r}'",
+          tip="pass '\{r}' together with '\{alabel}'",
+          usage~,
+          help_cmd~,
+        ),
+      )
+    } else if missing.length() > 1 {
+      let list = missing.map(s => "'\{s}'").join(", ")
+      return Some(
+        ParseError(
+          message="the argument '\{alabel}' requires: \{list}",
+          tip="",
+          usage~,
+          help_cmd~,
+        ),
+      )
+    }
+  }
+  for group in spec.groups {
+    if group.multiple {
+      continue
+    }
+    let active_labels : Array[String] = []
+    let all_labels : Array[String] = []
+    for item in group.args {
+      let lbl = ref_display_label(item)
+      if !all_labels.contains(lbl) {
+        all_labels.push(lbl)
+      }
+      if is_ref_active(item) && !active_labels.contains(lbl) {
+        active_labels.push(lbl)
+      }
+    }
+    if active_labels.length() > 1 {
+      return Some(
+        ParseError(
+          message="the argument '\{active_labels[0]}' cannot be used with '\{active_labels[1]}'",
+          tip="group '\{group.name}' accepts only one of: \{all_labels.join(", ")}",
+          usage~,
+          help_cmd~,
+        ),
+      )
+    }
+  }
+  None
+}
+
+///|
+fn validate_required_groups() using (
+  ctx : DiagCtx,
+  state : ActiveState,
+) -> ParseError? {
+  let #(spec~, ..) = ctx
+  let usage = format_usage_plain(spec)
+  let help_cmd = help_cmd_for(spec)
+  for group in spec.groups {
+    if !group.required {
+      continue
+    }
+    let all_labels : Array[String] = []
+    let mut satisfied = false
+    for item in group.args {
+      let lbl = ref_display_label(item)
+      if !all_labels.contains(lbl) {
+        all_labels.push(lbl)
+      }
+      if is_ref_active(item) {
+        satisfied = true
+      }
+    }
+    if !satisfied {
+      let msg = if all_labels.is_empty() {
+        "a required argument from group '\{group.name}' was not provided"
+      } else {
+        let quoted = all_labels.map(s => "'\{s}'").join(", ")
+        "one of the following arguments is required: \{quoted}"
+      }
+      return Some(
+        ParseError(
+          message=msg,
+          tip="provide at least one argument from group '\{group.name}'",
+          usage~,
+          help_cmd~,
+        ),
+      )
+    }
+  }
+  None
+}

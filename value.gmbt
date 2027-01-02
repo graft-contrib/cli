@@ -1,0 +1,30 @@
+///|
+/// Trait for CLI-parseable scalar and container values used by `graft-contrib/cli`
+/// and `graft-contrib/cli/row` (`All[R, @cli.ArgValue]` / `All[FromStruct[T], @cli.ArgValue]`).
+///
+/// Built-in implementations cover `String`, `Int32` (`Int`), `Int64`, `Double`,
+/// `Bool`, `Option[U]`, and `Array[U]` (generated via `@gen.arg_value_impls!`);
+/// downstream packages may implement `ArgValue` for custom domain types.
+pub(open) trait ArgValue {
+  parse_cli(String) -> Self?
+  cli_value_parser(Self?) -> ValueParser
+  cli_type_name(Self?) -> String
+}
+
+///|
+fn parse_bool_cli(raw : String) -> Bool? {
+  match raw.trim().to_lower() {
+    "true" | "1" | "yes" | "on" => Some(true)
+    "false" | "0" | "no" | "off" => Some(false)
+    _ => None
+  }
+}
+
+///|
+const ArgValueBuiltinImpls = @gen.arg_value_impls! {
+  String | Some(raw)           | Str    | STRING
+  Int32  | parse_i32(raw)      | Int32  | INT
+  Int64  | parse_i64(raw)      | Int64  | INT64
+  Double | parse_double(raw)   | Double | FLOAT
+  Bool   | parse_bool_cli(raw) | Bool   | BOOL
+}

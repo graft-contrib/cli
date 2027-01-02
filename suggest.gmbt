@@ -1,0 +1,245 @@
+///|
+priv type RankedCand = #(
+  tier : Int32,
+  dist : Int32,
+  len_diff : Int32,
+  candidate : String,
+)
+
+///|
+fn strip_leading_dashes(s : String) -> String {
+  let mut i = 0
+  while i < s.length() && s[i] is '-' {
+    i += 1
+  }
+  if i == 0 {
+    s
+  } else {
+    s[i:].to_owned()
+  }
+}
+
+///|
+fn normalize_suggest_key(s : String, strip_dashes : Bool) -> String {
+  let low = s.trim().to_lower().to_owned().replace_all(old="_", new="-")
+  if strip_dashes {
+    strip_leading_dashes(low)
+  } else {
+    low
+  }
+}
+
+///|
+fn is_ordered_subsequence(needle : StringView, haystack : StringView) -> Bool {
+  guard !needle.is_empty() else { return false }
+  let nlen = needle.length()
+  let mut ni = 0
+  for i in 0..<haystack.length() {
+    if haystack[i] == needle[ni] {
+      ni += 1
+      if ni == nlen {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn hyphen_initials(s : String) -> String {
+  let sb = StringBuilder()
+  let mut take = true
+  for ch in s {
+    if ch == '-' {
+      take = true
+    } else if take {
+      sb.write_char(ch)
+      take = false
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn abs_i32(x : Int32) -> Int32 {
+  if x < 0 {
+    -x
+  } else {
+    x
+  }
+}
+
+///|
+/// Computes Optimal String Alignment (Damerau-Levenshtein) distance between
+/// two strings (case-sensitive). Adjacent transpositions cost 1.
+pub fn damerau_levenshtein(a : String, b : String) -> Int32 {
+  let m = a.length()
+  let n = b.length()
+  guard m != 0 else { return n }
+  guard n != 0 else { return m }
+  let prev2 = Array::make(n + 1, 0)
+  let prev = Array::makei(n + 1, j => j)
+  let curr = Array::make(n + 1, 0)
+  for i in 1..<=m {
+    curr[0] = i
+    for j in 1..<=n {
+      let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 }
+      let del = prev[j] + 1
+      let ins = curr[j - 1] + 1
+      let sub = prev[j - 1] + cost
+      let mut best = if del < ins { del } else { ins }
+      if sub < best {
+        best = sub
+      }
+      if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+        let trans = prev2[j - 2] + 1
+        if trans < best {
+          best = trans
+        }
+      }
+      curr[j] = best
+    }
+    for j in 0..<=n {
+      prev2[j] = prev[j]
+      prev[j] = curr[j]
+    }
+  }
+  prev[n]
+}
+
+///|
+fn effective_dl_cap(max_len : Int32, max_distance : Int32) -> Int32 {
+  if max_distance <= 1 {
+    return 1
+  }
+  if max_len <= 3 {
+    if max_distance < 2 {
+      max_distance
+    } else {
+      2
+    }
+  } else if max_len <= 6 {
+    if max_distance < 3 {
+      max_distance
+    } else {
+      3
+    }
+  } else if max_distance == 3 {
+    let dynamic = max_len / 3 + 2
+    if dynamic < 3 {
+      3
+    } else if dynamic > 4 { 4 } else { dynamic }
+  } else {
+    max_distance
+  }
+}
+
+///|
+fn compare_ranked(a : RankedCand, b : RankedCand) -> Int32 {
+  if a.tier != b.tier {
+    return a.tier - b.tier
+  }
+  if a.dist != b.dist {
+    return a.dist - b.dist
+  }
+  if a.len_diff != b.len_diff {
+    return a.len_diff - b.len_diff
+  }
+  a.candidate.compare(b.candidate)
+}
+
+///|
+/// Suggests up to `max_results` closest candidates ordered by match tier:
+/// - case/separator-normalized exact match
+/// - Damerau-Levenshtein typo match (adaptive length threshold, >=50% similarity)
+/// - prefix match
+/// - hyphen-segment initials match (e.g. `cc` -> `control-center`)
+/// - flag abbreviation subsequence (e.g. `--bg` -> `--background`)
+pub fn suggest_many(
+  input : String,
+  candidates : Array[String],
+  max_results~ : Int32 = 3,
+  max_distance~ : Int32 = 3,
+) -> Array[String] {
+  let trimmed_in = input.trim().to_owned()
+  if trimmed_in.is_empty() || max_results <= 0 {
+    return []
+  }
+  let in_is_flag = trimmed_in.has_prefix("-")
+  let seen : Map[String, Bool] = Map([])
+  let ranked : Array[RankedCand] = []
+  for c in candidates {
+    if c.is_empty() || c == trimmed_in || seen.contains(c) {
+      continue
+    }
+    seen[c] = true
+    let cand_is_flag = c.has_prefix("-")
+    let strip = in_is_flag && cand_is_flag
+    let norm_in = normalize_suggest_key(trimmed_in, strip)
+    let norm_cand = normalize_suggest_key(c, strip)
+    if norm_in.is_empty() || norm_cand.is_empty() {
+      continue
+    }
+    let in_len = norm_in.length()
+    let cand_len = norm_cand.length()
+    let max_len = if in_len > cand_len { in_len } else { cand_len }
+    let len_diff = abs_i32(cand_len - in_len)
+    if norm_in == norm_cand {
+      ranked.push(#(tier = 0, dist = 0, len_diff~, candidate = c))
+      continue
+    }
+    let d = damerau_levenshtein(norm_in, norm_cand)
+    let eff_cap = effective_dl_cap(max_len, max_distance)
+    if d > 0 && d < eff_cap && d * 2 <= max_len {
+      ranked.push(#(tier = 1, dist = d, len_diff~, candidate = c))
+      continue
+    }
+    if norm_cand.has_prefix(norm_in) &&
+      (in_len >= 3 || (in_len == 2 && cand_len <= 6)) {
+      ranked.push(#(tier = 2, dist = len_diff, len_diff~, candidate = c))
+      continue
+    }
+    if norm_cand.contains("-") &&
+      in_len >= 2 &&
+      hyphen_initials(norm_cand) == norm_in {
+      ranked.push(#(tier = 3, dist = len_diff, len_diff~, candidate = c))
+      continue
+    }
+    if strip &&
+      in_len >= 2 &&
+      norm_in[0] == norm_cand[0] &&
+      is_ordered_subsequence(norm_in, norm_cand) {
+      ranked.push(#(tier = 4, dist = len_diff, len_diff~, candidate = c))
+      continue
+    }
+  }
+  if ranked.is_empty() {
+    return []
+  }
+  ranked.sort_by(compare_ranked)
+  let best = ranked[0]
+  let out : Array[String] = []
+  for item in ranked {
+    if out.length() >= max_results {
+      break
+    }
+    if item.tier != best.tier {
+      break
+    }
+    if best.tier == 1 && item.dist > best.dist + 1 {
+      break
+    }
+    out.push(item.candidate)
+  }
+  out
+}
+
+///|
+/// Suggests the closest candidate for `input`, or `None` if nothing matches closely.
+pub fn suggest(
+  input : String,
+  candidates : Array[String],
+  max_distance~ : Int32 = 3,
+) -> String? {
+  suggest_many(input, candidates, max_results=1, max_distance~).get(0)
+}

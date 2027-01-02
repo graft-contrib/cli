@@ -1,0 +1,294 @@
+///|
+fn[K : Label, V : @cli.ArgValue] add_row_field_opt(
+  cmd : @cli.Command,
+  ctx : OptCtx,
+) -> @cli.Command {
+  let k = @tuple.label_name[K]()
+  #inline match CheckedCliField[K, V] {
+    Bool => ctx.flag(cmd, k)
+    U? => ctx.opt(cmd, k, (None : U?))
+    Array[U] => ctx.many(cmd, k, (None : U?))
+    _ => ctx.req(cmd, k, (None : V?))
+  }
+}
+
+///|
+fn[R : NamedTuple] add_row_opts(
+  cmd : @cli.Command,
+  ctx : OptCtx,
+) -> @cli.Command where All[R, @cli.ArgValue] {
+  #inline match R {
+    #() => cmd
+    #(K : V, ..Rest) =>
+      add_row_opts[Rest](add_row_field_opt[K, V](cmd, ctx), ctx)
+  }
+}
+
+///|
+/// Builds a `@cli.Command` automatically from `NamedTuple` row schema `R`:
+/// - `Bool` -> boolean switch (`--name`)
+/// - `Option[U]` -> optional value option (`--name <TYPE>`)
+/// - `Array[U]` -> repeatable multi-value option (`--name <TYPE>`)
+/// - scalar `V : @cli.ArgValue` -> required value option (`--name <TYPE>`)
+#graft.monomorph
+pub fn[R : NamedTuple] command_for_row(
+  name : String,
+  about~ : String = "",
+  version~ : String = "",
+  include_version~ : Bool = false,
+  env_prefix~ : String = "",
+  bind_env~ : Bool = false,
+) -> @cli.Command where All[R, @cli.ArgValue] {
+  let ctx = OptCtx::new(env_prefix~, bind_env~)
+  add_row_opts[R](
+    @cli.Command::new(name, about, version~, include_version~),
+    ctx,
+  )
+}
+
+///|
+/// Builds a `@cli.Command` automatically from any accessible `pub(all) struct` `T`
+/// via `FromStruct[T]` + `All[FromStruct[T], @cli.ArgValue]` (zero macro boilerplate).
+#graft.monomorph
+pub fn[T] command_for_struct(
+  name : String,
+  about~ : String = "",
+  version~ : String = "",
+  include_version~ : Bool = false,
+  env_prefix~ : String = "",
+  bind_env~ : Bool = false,
+) -> @cli.Command where All[FromStruct[T], @cli.ArgValue] {
+  #inline match FromStruct[T] {
+    R : NamedTuple =>
+      command_for_row[R](
+        name,
+        about~,
+        version~,
+        include_version~,
+        env_prefix~,
+        bind_env~,
+      )
+    _ =>
+      @graft.compile_error!(
+        "command_for_struct requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Renders help text derived directly from `NamedTuple` row schema `R`.
+#graft.monomorph
+pub fn[R : NamedTuple] help_for_row(
+  name : String,
+  about~ : String = "",
+  env_prefix~ : String = "",
+  theme~ : @cli.Theme = @cli.Theme::plain(),
+  term_width~ : Int32 = 100,
+) -> String where All[R, @cli.ArgValue] {
+  command_for_row[R](name, about~, env_prefix~).render_help(theme~, term_width~)
+}
+
+///|
+/// Renders help text derived directly from any accessible `pub(all) struct` `T`.
+#graft.monomorph
+pub fn[T] help_for_struct(
+  name : String,
+  about~ : String = "",
+  env_prefix~ : String = "",
+  theme~ : @cli.Theme = @cli.Theme::plain(),
+  term_width~ : Int32 = 100,
+) -> String where All[FromStruct[T], @cli.ArgValue] {
+  command_for_struct[T](name, about~, env_prefix~).render_help(
+    theme~,
+    term_width~,
+  )
+}
+
+///|
+/// Renders help text for `T` using an ambient `using (theme : @cli.Theme)` capability.
+#graft.monomorph
+pub fn[T] help_for_struct_themed(name : String, about : String) using (
+  theme : @cli.Theme,
+) -> String where All[FromStruct[T], @cli.ArgValue] {
+  command_for_struct[T](name, about~).render_help(theme~)
+}
+
+///|
+fn[K : Label, V : @cli.ArgValue] extract_field_value(
+  r : MatchReader,
+) -> CheckedCliField[K, V] raise @cli.ParseError {
+  let k = @tuple.label_name[K]()
+  #inline match CheckedCliField[K, V] {
+    Bool => r.flag(k)
+    U? => r.opt(k)
+    Array[U] => r.many(k)
+    _ => r.req(k)
+  }
+}
+
+///|
+fn[R : NamedTuple] extract_row_reader(
+  r : MatchReader,
+) -> R raise @cli.ParseError where All[R, @cli.ArgValue] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let val : V = extract_field_value[K, V](r)
+      let rest : Rest = extract_row_reader[Rest](r)
+      @tuple.cons_named[K](val, rest)
+    }
+  }
+}
+
+///|
+/// Extracts a strongly-typed `NamedTuple` row `R` from parsed `@cli.Matches`.
+#graft.monomorph
+pub fn[R : NamedTuple] extract_row(
+  m : @cli.Matches,
+) -> R raise @cli.ParseError where All[R, @cli.ArgValue] {
+  extract_row_reader[R](MatchReader::new(m))
+}
+
+///|
+/// Extracts a strongly-typed `pub(all) struct` `T` from parsed `@cli.Matches`
+/// via `FromStruct[T]` + `@tuple.to_struct[T]`.
+#graft.monomorph
+pub fn[T] extract_struct(
+  m : @cli.Matches,
+) -> T raise @cli.ParseError where All[FromStruct[T], @cli.ArgValue] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => @tuple.to_struct[T](extract_row[R](m))
+    _ =>
+      @graft.compile_error!(
+        "extract_struct requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Parses `argv` into `@cli.ParseResult[R]`, keeping `--help` and `--version`
+/// distinct from `ParseError`.
+#graft.monomorph
+pub fn[R : NamedTuple] parse_row_result(
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  version~ : String = "",
+  include_version~ : Bool = false,
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> @cli.ParseResult[R] raise @cli.ParseError where All[R, @cli.ArgValue] {
+  let cmd = command_for_row[R](
+    name,
+    about~,
+    version~,
+    include_version~,
+    env_prefix~,
+    bind_env=env is Some(_),
+  )
+  parse_cmd_result(cmd, argv, env?, r => extract_row_reader[R](r))
+}
+
+///|
+/// Parses `argv` directly into `NamedTuple` row `R`.
+#graft.monomorph
+pub fn[R : NamedTuple] parse_row(
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  version~ : String = "",
+  include_version~ : Bool = false,
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> R raise @cli.ParseError where All[R, @cli.ArgValue] {
+  unwrap_parse_result(
+    parse_row_result[R](
+      argv,
+      name~,
+      about~,
+      version~,
+      include_version~,
+      env?,
+      env_prefix~,
+    ),
+  )
+}
+
+///|
+/// Parses `argv` into `@cli.ParseResult[T]` for any accessible `pub(all) struct` `T`.
+#graft.monomorph
+pub fn[T] parse_struct_result(
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  version~ : String = "",
+  include_version~ : Bool = false,
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> @cli.ParseResult[T] raise @cli.ParseError where All[FromStruct[T], @cli.ArgValue] {
+  #inline match FromStruct[T] {
+    R : NamedTuple =>
+      map_parse_result(
+        parse_row_result[R](
+          argv,
+          name~,
+          about~,
+          version~,
+          include_version~,
+          env?,
+          env_prefix~,
+        ),
+        r => @tuple.to_struct[T](r),
+      )
+    _ =>
+      @graft.compile_error!(
+        "parse_struct_result requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Parses `argv` directly into any accessible `pub(all) struct` `T` with zero macros.
+#graft.monomorph
+pub fn[T] parse_struct(
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  version~ : String = "",
+  include_version~ : Bool = false,
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> T raise @cli.ParseError where All[FromStruct[T], @cli.ArgValue] {
+  unwrap_parse_result(
+    parse_struct_result[T](
+      argv,
+      name~,
+      about~,
+      version~,
+      include_version~,
+      env?,
+      env_prefix~,
+    ),
+  )
+}
+
+///|
+/// Parses `argv` into `NamedTuple` row `R` using an ambient `using (env : CliEnv)` capability.
+#graft.monomorph
+pub fn[R : NamedTuple] parse_row_with_env(
+  argv : Array[String],
+  name : String,
+) using (env : CliEnv) -> R raise @cli.ParseError where All[R, @cli.ArgValue] {
+  parse_row[R](argv, name~, env=env.lookup, env_prefix=env.prefix)
+}
+
+///|
+/// Parses `argv` into `T` using an ambient `using (env : CliEnv)` capability.
+/// Binds environment variables as `PREFIX_FIELD_NAME` (or `FIELD_NAME` when
+/// `env.prefix` is empty), with explicit CLI flags taking precedence.
+#graft.monomorph
+pub fn[T] parse_struct_with_env(argv : Array[String], name : String) using (
+  env : CliEnv,
+) -> T raise @cli.ParseError where All[FromStruct[T], @cli.ArgValue] {
+  parse_struct[T](argv, name~, env=env.lookup, env_prefix=env.prefix)
+}

@@ -1,0 +1,709 @@
+///|
+/// Target shell for completion script generation.
+#derive(Debug, Eq)
+pub(all) enum Shell {
+  Bash
+  Zsh
+  Fish
+  Nushell
+}
+
+///|
+priv type CompletionValueSpec = #(
+  value_name : String,
+  possible : Array[String],
+  hint : ValueHint,
+)
+
+///|
+priv type NuCompleter = #(name : String, values : Array[String])
+
+///|
+/// Parses a shell name (`bash`, `zsh`, `fish`, `nu`, `nushell`).
+pub fn Shell::parse(raw : String) -> Shell? {
+  match raw.trim().to_lower() {
+    "bash" => Some(Bash)
+    "zsh" => Some(Zsh)
+    "fish" => Some(Fish)
+    "nu" | "nushell" => Some(Nushell)
+    _ => None
+  }
+}
+
+///|
+/// Generates a recursive shell completion script for `self`.
+pub fn Command::completions(self : Command, shell : Shell) -> String {
+  match shell {
+    Bash => gen_bash(self)
+    Zsh => gen_zsh(self)
+    Fish => gen_fish(self)
+    Nushell => gen_nushell(self)
+  }
+}
+
+///|
+fn sanitize_ident(s : String) -> String {
+  let sb = StringBuilder()
+  for ch in s {
+    if (ch >= 'a' && ch <= 'z') ||
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= '0' && ch <= '9') {
+      sb.write_char(ch)
+    } else {
+      sb.write_char('_')
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn collect_all_commands(
+  spec : Command,
+  inherited : Array[Opt],
+  out : Array[Command],
+) -> Unit {
+  let merged = merge_global_opts(spec.options, inherited)
+  let with_globals = { ..spec, options: merged, }
+  out.push(with_globals)
+  let child_globals = collect_global_opts(merged)
+  for sc in spec.subcommands {
+    if !sc.hidden {
+      collect_all_commands(
+        normalize_sub_path(spec.path, sc),
+        child_globals,
+        out,
+      )
+    }
+  }
+}
+
+///|
+fn bash_dq_escape(s : String) -> String {
+  s.replace_all(old="\\", new="\\\\").replace_all(
+    old="\"",
+    new="\\\"",
+  ).replace_all(old="$", new="\\$").replace_all(old="`", new="\\`").replace_all(
+    old="\n",
+    new=" ",
+  )
+}
+
+///|
+fn bash_wordlist(items : Array[String]) -> String {
+  items.map(bash_dq_escape).join(" ")
+}
+
+///|
+fn bash_value_action(
+  val_spec : CompletionValueSpec,
+  var_name : String,
+) -> String {
+  let #(possible~, hint~, ..) = val_spec
+  if !possible.is_empty() {
+    "COMPREPLY=( $(compgen -W \"\{bash_wordlist(possible)}\" -- \"$\{var_name}\") )"
+  } else {
+    match hint {
+      FilePath => "COMPREPLY=( $(compgen -f -- \"$\{var_name}\") )"
+      DirPath => "COMPREPLY=( $(compgen -d -- \"$\{var_name}\") )"
+      Executable => "COMPREPLY=( $(compgen -c -- \"$\{var_name}\") )"
+      Any => "COMPREPLY=()"
+    }
+  }
+}
+
+///|
+fn gen_bash(spec : Command) -> String {
+  let fn_name = "_\{sanitize_ident(spec.name)}_completions"
+  let cmds : Array[Command] = []
+  collect_all_commands(spec, [], cmds)
+  let sb = StringBuilder()
+  sb.write_string("\{fn_name}() {\n")
+  sb.write_string("  local i cur prev cmd_path skip_next\n")
+  sb.write_string("  COMPREPLY=()\n")
+  sb.write_string("  cur=\"${COMP_WORDS[COMP_CWORD]}\"\n")
+  sb.write_string("  prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n")
+  sb.write_string("  cmd_path=\"\{bash_dq_escape(spec.path)}\"\n")
+  sb.write_string("  skip_next=0\n")
+  sb.write_string("  for ((i=1; i<COMP_CWORD; i++)); do\n")
+  sb.write_string("    if [[ $skip_next -eq 1 ]]; then\n")
+  sb.write_string("      skip_next=0\n")
+  sb.write_string("      continue\n")
+  sb.write_string("    fi\n")
+  sb.write_string("    case \"${COMP_WORDS[i]}\" in\n")
+  sb.write_string("      --) break ;;\n")
+  sb.write_string("      -*=* ) ;;\n")
+  sb.write_string("      -*)\n")
+  let has_any_val_opts = cmds.iter().any(
+    c => all_opts_with_builtins(c).iter().any(o => o.takes_value()),
+  )
+  if has_any_val_opts {
+    sb.write_string("        case \"$cmd_path\" in\n")
+    for c in cmds {
+      let val_pats : Array[String] = []
+      for o in all_opts_with_builtins(c) {
+        if o.takes_value() {
+          if !o.short.is_empty() {
+            val_pats.push(o.short)
+          }
+          val_pats.push(o.long)
+          for al in o.aliases {
+            val_pats.push(al)
+          }
+        }
+      }
+      if !val_pats.is_empty() {
+        sb.write_string("          \"\{c.path}\")\n")
+        sb.write_string("            case \"${COMP_WORDS[i]}\" in\n")
+        sb.write_string("              \{val_pats.join("|")}) skip_next=1 ;;\n")
+        sb.write_string("            esac ;;\n")
+      }
+    }
+    sb.write_string("        esac ;;\n")
+  } else {
+    sb.write_string("        ;;\n")
+  }
+  sb.write_string("      *)\n")
+  sb.write_string("        case \"$cmd_path\" in\n")
+  for c in cmds {
+    let visible_subs = c.subcommands.filter(sc => !sc.hidden)
+    if !visible_subs.is_empty() {
+      sb.write_string("          \"\{c.path}\")\n")
+      sb.write_string("            case \"${COMP_WORDS[i]}\" in\n")
+      for sc in visible_subs {
+        let pats : Array[String] = [sc.name]
+        for al in sc.aliases {
+          pats.push(al)
+        }
+        sb.write_string(
+          "              \{pats.join("|")}) cmd_path=\"$cmd_path \{sc.name}\" ;;\n",
+        )
+      }
+      sb.write_string("            esac ;;\n")
+    }
+  }
+  sb.write_string("        esac ;;\n")
+  sb.write_string("    esac\n")
+  sb.write_string("  done\n\n")
+  sb.write_string("  case \"$cmd_path\" in\n")
+  for c in cmds {
+    let opts = all_opts_with_builtins(c)
+    let words : Array[String] = []
+    for sc in c.subcommands {
+      if !sc.hidden {
+        words.push(sc.name)
+      }
+    }
+    for o in opts {
+      words.push(o.long)
+      for al in o.aliases {
+        words.push(al)
+      }
+      if o.negated_long() is Some(neg) {
+        words.push(neg)
+      }
+      if !o.short.is_empty() {
+        words.push(o.short)
+      }
+    }
+    sb.write_string("    \"\{c.path}\")\n")
+    let val_opts : Array[Opt] = []
+    for o in opts {
+      if o.takes_value() {
+        val_opts.push(o)
+      }
+    }
+    if !val_opts.is_empty() {
+      sb.write_string("      case \"$cur\" in\n")
+      for o in val_opts {
+        let eq_pats : Array[String] = ["\{o.long}=*"]
+        for al in o.aliases {
+          eq_pats.push("\{al}=*")
+        }
+        let vs : CompletionValueSpec = #(
+          value_name = o.value_name,
+          possible = o.possible_values,
+          hint = o.value_hint,
+        )
+        sb.write_string("        \{eq_pats.join("|")})\n")
+        sb.write_string("          local opt_prefix=\"${cur%%=*}=\"\n")
+        sb.write_string("          local val_cur=\"${cur#*=}\"\n")
+        sb.write_string("          \{bash_value_action(vs, "val_cur")}\n")
+        sb.write_string(
+          "          if [[ ${#COMPREPLY[@]} -gt 0 ]]; then COMPREPLY=( \"${COMPREPLY[@]/#/$opt_prefix}\" ); fi\n",
+        )
+        sb.write_string("          return 0 ;;\n")
+      }
+      sb.write_string("      esac\n")
+      sb.write_string("      case \"$prev\" in\n")
+      for o in val_opts {
+        let pats : Array[String] = []
+        if !o.short.is_empty() {
+          pats.push(o.short)
+        }
+        pats.push(o.long)
+        for al in o.aliases {
+          pats.push(al)
+        }
+        let vs : CompletionValueSpec = #(
+          value_name = o.value_name,
+          possible = o.possible_values,
+          hint = o.value_hint,
+        )
+        let pat = pats.join("|")
+        sb.write_string(
+          "        \{pat}) \{bash_value_action(vs, "cur")}; return 0 ;;\n",
+        )
+      }
+      sb.write_string("      esac\n")
+    }
+    sb.write_string(
+      "      COMPREPLY=( $(compgen -W \"\{bash_wordlist(words)}\" -- \"$cur\") )\n",
+    )
+    let visible_args = c.args.filter(a => !a.hidden)
+    if c.subcommands.is_empty() && !visible_args.is_empty() {
+      let first = visible_args[0]
+      if !first.possible_values.is_empty() {
+        let vs : CompletionValueSpec = #(
+          value_name = first.name,
+          possible = first.possible_values,
+          hint = first.value_hint,
+        )
+        sb.write_string(
+          "      if [[ \"$cur\" != -* ]]; then \{bash_value_action(vs, "cur")}; fi\n",
+        )
+      } else if first.value_hint != ValueHint::Any {
+        let vs : CompletionValueSpec = #(
+          value_name = first.name,
+          possible = [],
+          hint = first.value_hint,
+        )
+        sb.write_string(
+          "      if [[ \"$cur\" != -* && ${#COMPREPLY[@]} -eq 0 ]]; then \{bash_value_action(vs, "cur")}; fi\n",
+        )
+      }
+    }
+    sb.write_string("      return 0 ;;\n")
+  }
+  sb.write_string("  esac\n")
+  sb.write_string("}\n")
+  sb.write_string("complete -F \{fn_name} \{spec.name}\n")
+  sb.to_string()
+}
+
+///|
+fn zsh_escape(s : String) -> String {
+  s.replace_all(old="\r\n", new=" ").replace_all(old="\r", new=" ").replace_all(
+    old="\n",
+    new=" ",
+  ).replace_all(old="\\", new="\\\\").replace_all(
+    old="'",
+    new="'\\''",
+  ).replace_all(old=":", new="\\:").replace_all(old="[", new="\\[").replace_all(
+    old="]",
+    new="\\]",
+  ).replace_all(old="$", new="\\$")
+}
+
+///|
+fn zsh_escape_val(s : String) -> String {
+  s.replace_all(old="\\", new="\\\\").replace_all(
+    old="'",
+    new="'\\''",
+  ).replace_all(old="(", new="\\(").replace_all(old=")", new="\\)").replace_all(
+    old=" ",
+    new="\\ ",
+  ).replace_all(old="$", new="\\$")
+}
+
+///|
+fn zsh_value_action(val_spec : CompletionValueSpec) -> String {
+  let #(value_name~, possible~, hint~) = val_spec
+  if !possible.is_empty() {
+    let vals = possible.map(zsh_escape_val).join(" ")
+    ":\{zsh_escape(value_name)}:(\{vals})"
+  } else {
+    match hint {
+      FilePath => ":\{zsh_escape(value_name)}:_files"
+      DirPath => ":\{zsh_escape(value_name)}:_files -/"
+      Executable => ":\{zsh_escape(value_name)}:_command_names"
+      Any => ":\{zsh_escape(value_name)}:"
+    }
+  }
+}
+
+///|
+fn gen_zsh_fn(spec : Command, inherited : Array[Opt]) using (
+  sb : StringBuilder,
+) -> Unit {
+  let merged = merge_global_opts(spec.options, inherited)
+  let with_globals = { ..spec, options: merged, }
+  let child_globals = collect_global_opts(merged)
+  let fn_name = "_\{sanitize_ident(spec.path)}"
+  let visible_subs = spec.subcommands.filter(sc => !sc.hidden)
+  sb.write_string("\{fn_name}() {\n")
+  sb.write_string("  local context state state_descr line\n")
+  sb.write_string("  typeset -A opt_args\n")
+  if !visible_subs.is_empty() {
+    sb.write_string("  local -a commands\n")
+    sb.write_string("  commands=(\n")
+    for sc in visible_subs {
+      sb.write_string("    '\{sc.name}:\{zsh_escape(sc.about)}'\n")
+    }
+    sb.write_string("  )\n")
+  }
+  let arg_specs : Array[String] = []
+  for o in all_opts_with_builtins(with_globals) {
+    let about = zsh_escape(o.help)
+    let takes_val = o.takes_value()
+    let val_spec = if takes_val {
+      zsh_value_action(
+        #(
+          value_name = o.value_name,
+          possible = o.possible_values,
+          hint = o.value_hint,
+        ),
+      )
+    } else {
+      ""
+    }
+    let long_eq = if takes_val { "\{o.long}=" } else { o.long }
+    let short_plus = if takes_val { "\{o.short}+" } else { o.short }
+    if !o.short.is_empty() {
+      if o.multiple {
+        arg_specs.push(
+          "    '*'{\{short_plus},\{long_eq}}'[\{about}]\{val_spec}'",
+        )
+      } else {
+        arg_specs.push(
+          "    '(\{o.short} \{o.long})'{\{short_plus},\{long_eq}}'[\{about}]\{val_spec}'",
+        )
+      }
+    } else {
+      let mult = if o.multiple { "*" } else { "" }
+      arg_specs.push("    '\{mult}\{long_eq}[\{about}]\{val_spec}'")
+    }
+    for al in o.aliases {
+      let al_eq = if takes_val { "\{al}=" } else { al }
+      let mult = if o.multiple { "*" } else { "" }
+      arg_specs.push("    '\{mult}\{al_eq}[\{about}]\{val_spec}'")
+    }
+    if o.negated_long() is Some(neg) {
+      arg_specs.push("    '\{neg}[Disable \{zsh_escape(o.long)}]'")
+    }
+  }
+  if !visible_subs.is_empty() {
+    arg_specs.push("    '1: :->command'")
+    arg_specs.push("    '*:: :->args'")
+  } else {
+    let visible_args = spec.args.filter(a => !a.hidden)
+    for idx in 0..<visible_args.length() {
+      let a = visible_args[idx]
+      let pos = if a.multiple { "*" } else { "\{idx + 1}" }
+      let action = zsh_value_action(
+        #(
+          value_name = a.name,
+          possible = a.possible_values,
+          hint = a.value_hint,
+        ),
+      )
+      arg_specs.push("    '\{pos}\{action}'")
+    }
+  }
+  if arg_specs.is_empty() {
+    sb.write_string("  _arguments -C\n")
+  } else {
+    sb.write_string("  _arguments -C \\\n")
+    sb.write_string(arg_specs.join(" \\\n"))
+    sb.write_char('\n')
+  }
+  if !visible_subs.is_empty() {
+    sb.write_string("  case $state in\n")
+    sb.write_string("    command) _describe 'command' commands ;;\n")
+    sb.write_string("    args)\n")
+    sb.write_string("      case $line[1] in\n")
+    for sc in visible_subs {
+      let norm = normalize_sub_path(spec.path, sc)
+      let pat = if sc.aliases.is_empty() {
+        sc.name
+      } else {
+        "\{sc.name}|\{sc.aliases.join("|")}"
+      }
+      sb.write_string("        \{pat}) _\{sanitize_ident(norm.path)} ;;\n")
+    }
+    sb.write_string("      esac ;;\n")
+    sb.write_string("  esac\n")
+  }
+  sb.write_string("}\n\n")
+  for sc in visible_subs {
+    gen_zsh_fn(normalize_sub_path(spec.path, sc), child_globals)
+  }
+}
+
+///|
+fn gen_zsh(spec : Command) -> String {
+  given sb : StringBuilder = StringBuilder()
+  sb.write_string("#compdef \{spec.name}\n\n")
+  gen_zsh_fn(spec, [])
+  sb.write_string("_\{sanitize_ident(spec.path)} \"$@\"\n")
+  sb.to_string()
+}
+
+///|
+fn fish_escape(s : String) -> String {
+  s.replace_all(old="\r\n", new=" ").replace_all(old="\r", new=" ").replace_all(
+    old="\n",
+    new=" ",
+  ).replace_all(old="\\", new="\\\\").replace_all(old="'", new="\\'")
+}
+
+///|
+fn fish_condition(
+  path_groups : Array[Array[String]],
+  child_names : Array[String],
+) -> String {
+  let parts : Array[String] = []
+  for grp in path_groups {
+    parts.push("__fish_seen_subcommand_from \{grp.join(" ")}")
+  }
+  if !child_names.is_empty() {
+    parts.push("not __fish_seen_subcommand_from \{child_names.join(" ")}")
+  }
+  parts.join("; and ")
+}
+
+///|
+fn write_fish_cmd(
+  root_name : String,
+  spec : Command,
+  inherited : Array[Opt],
+  path_groups : Array[Array[String]],
+) using (sb : StringBuilder) -> Unit {
+  let merged = merge_global_opts(spec.options, inherited)
+  let child_globals = collect_global_opts(merged)
+  let with_globals = { ..spec, options: merged, }
+  let visible_subs = spec.subcommands.filter(sc => !sc.hidden)
+  let child_names : Array[String] = []
+  for sc in visible_subs {
+    child_names.push(sc.name)
+    for al in sc.aliases {
+      child_names.push(al)
+    }
+  }
+  let cond = fish_condition(path_groups, child_names)
+  let cond_part = if cond.is_empty() { "" } else { " -n '\{cond}'" }
+  for sc in visible_subs {
+    sb.write_string(
+      "complete -c \{root_name}\{cond_part} -f -a '\{fish_escape(sc.name)}' -d '\{fish_escape(sc.about)}'\n",
+    )
+    for al in sc.aliases {
+      sb.write_string(
+        "complete -c \{root_name}\{cond_part} -f -a '\{fish_escape(al)}' -d '\{fish_escape(sc.about)}'\n",
+      )
+    }
+  }
+  for o in all_opts_with_builtins(with_globals) {
+    let long = if o.long.has_prefix("--") {
+      o.long.clamped_view(start=2).to_owned()
+    } else {
+      o.long
+    }
+    let short_part = if !o.short.is_empty() && o.short.has_prefix("-") {
+      " -s \{o.short.clamped_view(start=1).to_owned()}"
+    } else {
+      ""
+    }
+    let val_part = if o.takes_value() {
+      if !o.possible_values.is_empty() {
+        " -x -a '\{fish_escape(o.possible_values.join(" "))}'"
+      } else {
+        match o.value_hint {
+          FilePath => " -r -F"
+          DirPath => " -x -a '(__fish_complete_directories)'"
+          Executable => " -x -a '(__fish_complete_command)'"
+          Any => " -r"
+        }
+      }
+    } else {
+      ""
+    }
+    sb.write_string(
+      "complete -c \{root_name}\{cond_part}\{short_part} -l \{long}\{val_part} -d '\{fish_escape(o.help)}'\n",
+    )
+    for al in o.aliases {
+      let al_name = if al.has_prefix("--") {
+        al.clamped_view(start=2).to_owned()
+      } else {
+        al
+      }
+      sb.write_string(
+        "complete -c \{root_name}\{cond_part} -l \{al_name}\{val_part} -d '\{fish_escape(o.help)}'\n",
+      )
+    }
+    if o.negated_long() is Some(neg) {
+      let neg_name = if neg.has_prefix("--") {
+        neg.clamped_view(start=2).to_owned()
+      } else {
+        neg
+      }
+      sb.write_string(
+        "complete -c \{root_name}\{cond_part} -l \{neg_name} -d 'Disable \{fish_escape(o.long)}'\n",
+      )
+    }
+  }
+  let visible_args = spec.args.filter(a => !a.hidden)
+  if visible_subs.is_empty() && !visible_args.is_empty() {
+    let first = visible_args[0]
+    if !first.possible_values.is_empty() {
+      sb.write_string(
+        "complete -c \{root_name}\{cond_part} -f -a '\{fish_escape(first.possible_values.join(" "))}'\n",
+      )
+    } else {
+      match first.value_hint {
+        FilePath => sb.write_string("complete -c \{root_name}\{cond_part} -F\n")
+        DirPath =>
+          sb.write_string(
+            "complete -c \{root_name}\{cond_part} -f -a '(__fish_complete_directories)'\n",
+          )
+        Executable =>
+          sb.write_string(
+            "complete -c \{root_name}\{cond_part} -f -a '(__fish_complete_command)'\n",
+          )
+        Any => ()
+      }
+    }
+  }
+  for sc in visible_subs {
+    let next_groups = path_groups.copy()
+    let grp : Array[String] = [sc.name]
+    for al in sc.aliases {
+      grp.push(al)
+    }
+    next_groups.push(grp)
+    write_fish_cmd(
+      root_name,
+      normalize_sub_path(spec.path, sc),
+      child_globals,
+      next_groups,
+    )
+  }
+}
+
+///|
+fn gen_fish(spec : Command) -> String {
+  given sb : StringBuilder = StringBuilder()
+  write_fish_cmd(spec.name, spec, [], [])
+  sb.to_string()
+}
+
+///|
+fn nu_type(possible : Array[String], hint : ValueHint) -> String {
+  if !possible.is_empty() {
+    "string"
+  } else {
+    match hint {
+      FilePath | DirPath => "path"
+      _ => "string"
+    }
+  }
+}
+
+///|
+fn nu_escape_dq(s : String) -> String {
+  s.replace_all(old="\\", new="\\\\").replace_all(
+    old="\"",
+    new="\\\"",
+  ).replace_all(old="\r\n", new="\\n").replace_all(
+    old="\r",
+    new="\\n",
+  ).replace_all(old="\n", new="\\n")
+}
+
+///|
+fn nu_inline_comment(s : String) -> String {
+  s.replace_all(old="\r\n", new=" ").replace_all(old="\r", new=" ").replace_all(
+    old="\n",
+    new=" ",
+  )
+}
+
+///|
+fn write_nu_cmd(
+  spec : Command,
+  inherited : Array[Opt],
+  completers : Array[NuCompleter],
+) using (sb : StringBuilder) -> Unit {
+  let merged = merge_global_opts(spec.options, inherited)
+  let child_globals = collect_global_opts(merged)
+  let with_globals = { ..spec, options: merged, }
+  if !spec.about.is_empty() {
+    for line in spec.about.split("\n") {
+      sb.write_string("# \{line.to_owned()}\n")
+    }
+  }
+  sb.write_string("export extern \"\{nu_escape_dq(spec.path)}\" [\n")
+  for o in all_opts_with_builtins(with_globals) {
+    let short_part = if !o.short.is_empty() { "(\{o.short})" } else { "" }
+    let help = nu_inline_comment(o.help)
+    if o.takes_value() {
+      let mut ty = nu_type(o.possible_values, o.value_hint)
+      if !o.possible_values.is_empty() {
+        let cname = "nu_complete_\{sanitize_ident(spec.path)}_\{sanitize_ident(o.long)}"
+        completers.push(#(name = cname, values = o.possible_values))
+        ty = "string@\{cname}"
+      }
+      sb.write_string("  \{o.long}\{short_part}: \{ty} # \{help}\n")
+      for al in o.aliases {
+        sb.write_string("  \{al}: \{ty} # Alias for \{o.long}\n")
+      }
+    } else {
+      sb.write_string("  \{o.long}\{short_part} # \{help}\n")
+      for al in o.aliases {
+        sb.write_string("  \{al} # Alias for \{o.long}\n")
+      }
+      if o.negated_long() is Some(neg) {
+        sb.write_string("  \{neg} # Disable \{o.long}\n")
+      }
+    }
+  }
+  if spec.subcommands.is_empty() {
+    for a in spec.args {
+      if a.hidden {
+        continue
+      }
+      let mut ty = nu_type(a.possible_values, a.value_hint)
+      if !a.possible_values.is_empty() {
+        let cname = "nu_complete_\{sanitize_ident(spec.path)}_\{sanitize_ident(a.name)}"
+        completers.push(#(name = cname, values = a.possible_values))
+        ty = "string@\{cname}"
+      }
+      let rest = if a.multiple { "..." } else { "" }
+      let opt = if a.required || a.multiple { "" } else { "?" }
+      let help = nu_inline_comment(a.help)
+      sb.write_string("  \{rest}\{a.name}\{opt}: \{ty} # \{help}\n")
+    }
+  }
+  sb.write_string("]\n\n")
+  for sc in spec.subcommands {
+    if !sc.hidden {
+      write_nu_cmd(normalize_sub_path(spec.path, sc), child_globals, completers)
+    }
+  }
+}
+
+///|
+fn gen_nushell(spec : Command) -> String {
+  let sb = StringBuilder()
+  let completers : Array[NuCompleter] = []
+  given body : StringBuilder = StringBuilder()
+  write_nu_cmd(spec, [], completers)
+  for item in completers {
+    let #(name~, values~) = item
+    let quoted = values.map(v => "\"\{nu_escape_dq(v)}\"").join(", ")
+    sb.write_string("def \"\{name}\" [] { [\{quoted}] }\n")
+  }
+  if !completers.is_empty() {
+    sb.write_char('\n')
+  }
+  sb.write_string(body.to_string())
+  sb.to_string()
+}

@@ -1,0 +1,116 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/cli/ansi"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn hyperlink(String, String, id? : String, enabled? : Bool) -> String
+
+pub fn parse_ansi_spans(String) -> Array[(Style, String)]
+
+pub fn resolve_color_level(ColorMode, Bool, no_color? : String, force_color? : String, clicolor? : String, clicolor_force? : String, colorterm? : String, term? : String, ci? : String, wt_session? : String) -> ColorLevel
+
+pub fn strip_ansi(String) -> String
+
+pub fn visible_len(String) -> Int32
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum AnsiColor {
+  Black
+  Red
+  Green
+  Yellow
+  Blue
+  Magenta
+  Cyan
+  White
+  BrightBlack
+  BrightRed
+  BrightGreen
+  BrightYellow
+  BrightBlue
+  BrightMagenta
+  BrightCyan
+  BrightWhite
+  Indexed(Byte)
+  Rgb(Byte, Byte, Byte)
+}
+pub fn AnsiColor::downgrade(Self, ColorLevel) -> Self?
+pub fn AnsiColor::from_ansi16(Int32) -> Self
+pub fn AnsiColor::from_hex(UInt32) -> Self
+pub fn AnsiColor::to_rgb(Self) -> (Byte, Byte, Byte)
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ColorLevel {
+  None
+  Basic16
+  Ansi256
+  TrueColor
+}
+pub fn ColorLevel::is_enabled(Self) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ColorMode {
+  Auto
+  Always
+  Never
+}
+pub fn ColorMode::parse(String) -> Self?
+
+#derive(Eq, @debug.Debug)
+pub struct Style {
+  fg_color : AnsiColor?
+  bg_color : AnsiColor?
+  ul_color : AnsiColor?
+  is_bold : Bool
+  is_dim : Bool
+  is_italic : Bool
+  underline_style_val : UnderlineStyle
+  is_blink : Bool
+  is_rapid_blink : Bool
+  is_invert : Bool
+  is_hidden : Bool
+  is_strikethrough : Bool
+  is_overline : Bool
+}
+pub fn Style::bg(Self, AnsiColor) -> Self
+pub fn Style::blink(Self) -> Self
+pub fn Style::bold(Self) -> Self
+pub fn Style::diff_sgr(Self, Self) -> String
+pub fn Style::dim(Self) -> Self
+pub fn Style::fg(Self, AnsiColor) -> Self
+pub fn Style::hidden(Self) -> Self
+pub fn Style::invert(Self) -> Self
+pub fn Style::is_empty(Self) -> Bool
+pub fn Style::italic(Self) -> Self
+pub fn Style::merge(Self, Self) -> Self
+pub fn Style::new() -> Self
+pub fn Style::overline(Self) -> Self
+pub fn Style::paint(Self, String, enabled? : Bool) -> String
+pub fn Style::paint_for(Self, String, ColorLevel) -> String
+pub fn Style::rapid_blink(Self) -> Self
+pub fn Style::sgr_code(Self) -> String
+pub fn Style::sgr_code_for(Self, ColorLevel) -> String
+pub fn Style::strikethrough(Self) -> Self
+pub fn Style::underline(Self) -> Self
+pub fn Style::underline_color(Self, AnsiColor) -> Self
+pub fn Style::underline_style(Self, UnderlineStyle) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum UnderlineStyle {
+  None
+  Single
+  Double
+  Curly
+  Dotted
+  Dashed
+}
+
+// Type aliases
+
+// Traits

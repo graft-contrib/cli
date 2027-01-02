@@ -1,0 +1,283 @@
+///|
+test "ColorMode and resolve_color_level::is_enabled" {
+  assert_eq(@ansi.ColorMode::parse("AUTO"), Some(Auto))
+  assert_eq(@ansi.ColorMode::parse("always"), Some(Always))
+  assert_eq(@ansi.ColorMode::parse("never"), Some(Never))
+  assert_true(@ansi.ColorMode::parse("bad") is None)
+
+  assert_eq(
+    @ansi.resolve_color_level(
+      .Always,
+      false,
+      no_color="1",
+      term="dumb",
+    ).is_enabled(),
+    true,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(
+      .Never,
+      true,
+      clicolor_force="1",
+      term="xterm",
+    ).is_enabled(),
+    false,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(
+      .Auto,
+      true,
+      no_color="1",
+      term="xterm",
+    ).is_enabled(),
+    false,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(
+      .Auto,
+      false,
+      clicolor_force="1",
+      term="xterm",
+    ).is_enabled(),
+    true,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, true, term="dumb").is_enabled(),
+    false,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, true, term="xterm").is_enabled(),
+    true,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, false, term="xterm").is_enabled(),
+    false,
+  )
+}
+
+///|
+test "Style paint, RGB/256 colors, strip_ansi, and visible_len" {
+  let s = @ansi.Style::new().bold().fg(.Cyan)
+  assert_eq(s.sgr_code(), "1;36")
+  let painted = s.paint("hello")
+  assert_eq(painted, "\u{1b}[1;36mhello\u{1b}[0m")
+  assert_eq(@ansi.strip_ansi(painted), "hello")
+  assert_eq(@ansi.visible_len(painted), 5)
+  assert_eq(s.paint("hello", enabled=false), "hello")
+
+  let rgb = @ansi.Style::new().fg(.Rgb(b'\x3B', b'\x82', b'\xF6')).bg(
+    .Indexed(b'\x10'),
+  )
+  assert_eq(rgb.sgr_code(), "38;2;59;130;246;48;5;16")
+}
+
+///|
+test "resolve_color_level, downgrade, extended SGR, diff_sgr, hyperlink, strip, and parse_ansi_spans" {
+  assert_eq(
+    @ansi.resolve_color_level(
+      .Auto,
+      true,
+      colorterm="truecolor",
+      term="xterm-256color",
+    ),
+    TrueColor,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, true, term="xterm-256color"),
+    Ansi256,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, true, term="xterm-direct"),
+    TrueColor,
+  )
+  assert_eq(@ansi.resolve_color_level(.Auto, false, force_color="2"), Ansi256)
+  assert_eq(@ansi.resolve_color_level(.Auto, true, force_color="0"), None)
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, true, no_color="1", force_color="3"),
+    None,
+  )
+  assert_eq(@ansi.resolve_color_level(.Auto, true, clicolor="0"), None)
+
+  let red_rgb = @ansi.AnsiColor::from_hex(0xFF0000U)
+  assert_eq(red_rgb.downgrade(.TrueColor), Some(red_rgb))
+  assert_eq(red_rgb.downgrade(.Basic16), Some(BrightRed))
+  assert_eq(red_rgb.downgrade(.None), None)
+  assert_true(red_rgb.downgrade(.Ansi256) is Some(Indexed(_)))
+
+  let curly = @ansi.Style::new().underline_style(.Curly).underline_color(
+    .Rgb(b'\xFF', b'\x00', b'\x00'),
+  ).overline()
+  assert_eq(curly.sgr_code(), "4:3;53;58;2;255;0;0")
+  assert_eq(curly.sgr_code_for(.Basic16), "4:3;53")
+
+  let p1 = @ansi.Style::new().bold().fg(.Red)
+  let p2 = @ansi.Style::new().bold().fg(.Green)
+  assert_eq(@ansi.Style::diff_sgr(p1, p2), "\u{1b}[32m")
+  assert_eq(@ansi.Style::diff_sgr(p1, p1), "")
+  assert_eq(@ansi.Style::diff_sgr(p1, @ansi.Style::new()), "\u{1b}[0m")
+
+  let link = @ansi.hyperlink("https://example.com", "click", id="abc")
+  assert_eq(@ansi.strip_ansi(link), "click")
+  assert_eq(
+    @ansi.strip_ansi(
+      "\u{1b}(B\u{1b}P>|kitty\u{1b}\\\u{1b}_Gok\u{1b}\\hi\u{9b}31m!",
+    ),
+    "hi!",
+  )
+
+  let parsed = @ansi.parse_ansi_spans(
+    "\u{1b}[1;38:2::10:20:30;4:3mhi\u{1b}[22;39;24m ok",
+  )
+  assert_eq(parsed.length(), 2)
+  assert_eq(parsed[0].1, "hi")
+  assert_true(parsed[0].0.is_bold)
+  assert_eq(parsed[0].0.underline_style_val, Curly)
+  assert_eq(
+    parsed[0].0.fg_color,
+    Some(Rgb((10).to_byte(), (20).to_byte(), (30).to_byte())),
+  )
+  assert_eq(parsed[1].1, " ok")
+  assert_true(parsed[1].0.is_empty())
+}
+
+///|
+test "CI/WT_SESSION level detection, diff_sgr roundtrip matrix, and adversarial sequences" {
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, false, ci="true", colorterm="truecolor"),
+    TrueColor,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, true, wt_session="{guid}"),
+    TrueColor,
+  )
+  assert_eq(@ansi.resolve_color_level(.Auto, false, ci="false"), None)
+
+  let palette : Array[@ansi.Style] = [
+    @ansi.Style::new(),
+    @ansi.Style::new().bold().fg(.Red),
+    @ansi.Style::new().dim().italic().fg(.BrightCyan).bg(.Black),
+    @ansi.Style::new().bold().dim().underline_style(.Curly).underline_color(
+      .Rgb((10).to_byte(), (200).to_byte(), (50).to_byte()),
+    ),
+    @ansi.Style::new().blink().rapid_blink().invert().hidden(),
+    @ansi.Style::new().blink().strikethrough().overline().fg(
+      .Indexed((196).to_byte()),
+    ).bg(.Rgb((5).to_byte(), (6).to_byte(), (7).to_byte())),
+    @ansi.Style::new().underline_style(.Dotted).fg(.Green),
+  ]
+  for prev in palette {
+    for next in palette {
+      let diff = @ansi.Style::diff_sgr(prev, next)
+      let seq = "\u{1b}[\{prev.sgr_code()}mX\{diff}Y"
+      let spans = @ansi.parse_ansi_spans(seq)
+      let mut got_y = @ansi.Style::new()
+      for sp in spans {
+        if sp.1.contains("Y") {
+          got_y = sp.0
+        }
+      }
+      assert_eq(got_y, next)
+    }
+  }
+
+  assert_eq(@ansi.strip_ansi("\u{1b}[31"), "")
+  assert_eq(@ansi.strip_ansi("\u{1b}]8;;https://ex.com"), "")
+  assert_eq(@ansi.strip_ansi("\u{1b}P+q1234"), "")
+  assert_eq(@ansi.strip_ansi("\u{1b}_Ga=T,f=100;AAAA"), "")
+  assert_eq(@ansi.strip_ansi("\u{1b}[31\u{1b}[32mhi\u{1b}[0m"), "hi")
+  let utf8_link = @ansi.hyperlink("https://example.com/路径", "你好✨", id="u1")
+  assert_eq(@ansi.strip_ansi(utf8_link), "你好✨")
+  let mixed = @ansi.parse_ansi_spans(
+    "\u{1b}[38:5:196;48;2;1;2;3;4:5mA\u{1b}[38;2;9;8;7;48:2::4:5:6;59mB\u{1b}[0m",
+  )
+  assert_eq(mixed.length(), 2)
+  assert_eq(mixed[0].0.fg_color, Some(Indexed((196).to_byte())))
+  assert_eq(
+    mixed[0].0.bg_color,
+    Some(Rgb((1).to_byte(), (2).to_byte(), (3).to_byte())),
+  )
+  assert_eq(mixed[0].0.underline_style_val, Dashed)
+  assert_eq(
+    mixed[1].0.fg_color,
+    Some(Rgb((9).to_byte(), (8).to_byte(), (7).to_byte())),
+  )
+  assert_eq(
+    mixed[1].0.bg_color,
+    Some(Rgb((4).to_byte(), (5).to_byte(), (6).to_byte())),
+  )
+}
+
+///|
+test "private CSI sequences ending in m do not reset active style" {
+  let text = "\u{1b}[31mA\u{1b}[?4mB\u{1b}[>4;2mC\u{1b}[<0mD\u{1b}[=1mE\u{1b}[!mF\u{1b}[0mG"
+  let spans = @ansi.parse_ansi_spans(text)
+  assert_eq(spans.length(), 2)
+  assert_eq(spans[0].1, "ABCDEF")
+  assert_eq(spans[0].0.fg_color, Some(Red))
+  assert_eq(spans[1].1, "G")
+  assert_true(spans[1].0.is_empty())
+}
+
+///|
+test "truncated extended SGR color sequences and parse_sgr_int overflow guard" {
+  let t1 = @ansi.parse_ansi_spans("\u{1b}[38;2;1;31mA")
+  assert_eq(t1.length(), 1)
+  assert_eq(t1[0].1, "A")
+  assert_true(t1[0].0.is_empty())
+
+  let t2 = @ansi.parse_ansi_spans("\u{1b}[48;2;1;2mB")
+  assert_eq(t2.length(), 1)
+  assert_true(t2[0].0.is_empty())
+
+  let t3 = @ansi.parse_ansi_spans("\u{1b}[58;2;1;2mC")
+  assert_eq(t3.length(), 1)
+  assert_true(t3[0].0.is_empty())
+
+  let t4 = @ansi.parse_ansi_spans("\u{1b}[38;5mD")
+  assert_eq(t4.length(), 1)
+  assert_true(t4[0].0.is_empty())
+
+  let big = @ansi.parse_ansi_spans(
+    "\u{1b}[1mX\u{1b}[99999999999999999999mY\u{1b}[38;5;99999999999999mZ",
+  )
+  assert_eq(big.length(), 2)
+  assert_eq(big[0].1, "XY")
+  assert_true(big[0].0.is_bold)
+  assert_eq(big[1].1, "Z")
+  assert_eq(big[1].0.fg_color, Some(Indexed(b'\xFF')))
+}
+
+///|
+test "AnsiColor::ul_code on Ansi256, CLICOLOR_FORCE trimming, and hyperlink sanitization" {
+  let ul_red = @ansi.Style::new().underline().underline_color(.Red)
+  assert_eq(ul_red.sgr_code_for(.Ansi256), "4;58;5;1")
+  assert_eq(ul_red.sgr_code_for(.TrueColor), "4;58;5;1")
+  assert_eq(ul_red.sgr_code_for(.Basic16), "4")
+
+  let ul_bright = @ansi.Style::new().underline().underline_color(.BrightCyan)
+  assert_eq(ul_bright.sgr_code_for(.Ansi256), "4;58;5;14")
+
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, false, clicolor_force=" 0 ", term="xterm"),
+    None,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, false, clicolor_force="   ", term="xterm"),
+    None,
+  )
+  assert_eq(
+    @ansi.resolve_color_level(.Auto, false, clicolor_force=" 1 ", term="xterm"),
+    Basic16,
+  )
+
+  let safe = @ansi.hyperlink(
+    "https://example.com/\u{1b}]0;pwn\u{07}\npath",
+    "click",
+    id="a;b\u{1b}c\u{07}",
+  )
+  assert_eq(
+    safe,
+    "\u{1b}]8;id=abc;https://example.com/]0;pwnpath\u{1b}\\click\u{1b}]8;;\u{1b}\\",
+  )
+  assert_eq(@ansi.hyperlink("\u{1b}\u{07}", "plain"), "plain")
+}

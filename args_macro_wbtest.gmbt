@@ -1,0 +1,183 @@
+///|
+#@cli.args(name="serve", about="Run HTTP server", version="0.2.0")
+#derive(Eq, Debug)
+struct ServeConfig {
+  #@cli.opt(short="p", default="8080", env="PORT", help="Listen port")
+  port : Int
+  #@cli.opt(long="host", default="127.0.0.1", help="Bind address")
+  host : String
+  #@cli.opt(long="max-body", default="1048576", help="Max request body bytes")
+  max_body : Int64
+  #@cli.opt(long="timeout", default="12.5", help="Idle timeout in seconds")
+  timeout : Double
+  #@cli.opt(short="c", long="config", help="Optional config path")
+  config : Option[String]
+  #@cli.opt(short="w", long="workers", help="Optional worker threads")
+  workers : Option[Int]
+  #@cli.opt(short="H", long="header", help="Extra response header")
+  headers : Array[String]
+  #@cli.flag(short="v", long="verbose", help="Enable verbose logging")
+  verbose : Bool
+  #@cli.arg(help="Document root directory", required=true)
+  root : String
+  #@cli.arg(help="Optional extra paths", required=false)
+  extra : Array[String]
+}
+
+///|
+#@cli.args(name="copy", about="Copy files with optional count")
+#derive(Eq, Debug)
+struct CopyArgs {
+  #@cli.flag(short="v", long="verbose", help="Verbosity level")
+  verbosity : Int
+  #@cli.arg(help="Number of copies", required=true)
+  count : Int
+  #@cli.arg(help="Optional destination", required=false)
+  dest : Option[String]
+}
+
+///|
+test "args_macro(wb): defaults, short/long opts, flags, multiple opts, and positional args" {
+  let cfg = ServeConfig::parse(["./public"])
+  assert_eq(
+    cfg,
+    {
+      port: 8080,
+      host: "127.0.0.1",
+      max_body: 1048576L,
+      timeout: 12.5,
+      config: None,
+      workers: None,
+      headers: [],
+      verbose: false,
+      root: "./public",
+      extra: [],
+    },
+  )
+
+  let custom = ServeConfig::parse(
+    [
+      "-p",
+      "9090",
+      "--host",
+      "0.0.0.0",
+      "--max-body",
+      "2097152",
+      "--timeout",
+      "3.25",
+      "-c",
+      "app.clj",
+      "-w",
+      "4",
+      "-H",
+      "X-A:1",
+      "-H",
+      "X-B:2",
+      "-v",
+      "/srv/www",
+      "a.html",
+      "b.html",
+    ],
+  )
+  assert_eq(
+    custom,
+    {
+      port: 9090,
+      host: "0.0.0.0",
+      max_body: 2097152L,
+      timeout: 3.25,
+      config: Some("app.clj"),
+      workers: Some(4),
+      headers: ["X-A:1", "X-B:2"],
+      verbose: true,
+      root: "/srv/www",
+      extra: ["a.html", "b.html"],
+    },
+  )
+}
+
+///|
+test "args_macro(wb): env fallback, CLI precedence, command metadata, and from_matches" {
+  let env = fn(k : String) -> String? {
+    if k == "PORT" {
+      Some("7000")
+    } else {
+      None
+    }
+  }
+  let from_env = ServeConfig::parse(["./site"], env~)
+  assert_eq(from_env.port, 7000)
+
+  // Explicit CLI argument overrides env
+  let cli_wins = ServeConfig::parse(["-p", "3000", "./site"], env~)
+  assert_eq(cli_wins.port, 3000)
+
+  // Command metadata, help rendering, completions, and manual from_matches
+  let cmd = ServeConfig::command()
+  assert_eq(cmd.name, "serve")
+  assert_eq(cmd.version, "0.2.0")
+  let help = cmd.render_help()
+  assert_true(help.contains("Run HTTP server"))
+  assert_true(help.contains("--port"))
+  assert_true(help.contains("PORT"))
+  assert_true(cmd.completions(Bash).contains("--port"))
+
+  guard cmd.parse(["--port", "4040", "./www"]) is Matched(m) else {
+    fail("expected Matched outcome")
+  }
+  let parsed = ServeConfig::from_matches(m)
+  assert_eq(parsed.port, 4040)
+  assert_eq(parsed.root, "./www")
+}
+
+///|
+test "args_macro(wb): typed positional Int, Option[String], flag count, and parse errors" {
+  let c = CopyArgs::parse(["-vv", "3", "/tmp/out"])
+  assert_eq(c, { verbosity: 2, count: 3, dest: Some("/tmp/out"), })
+
+  let c_min = CopyArgs::parse(["5"])
+  assert_eq(c_min, { verbosity: 0, count: 5, dest: None, })
+
+  // Invalid integer raises ParseError
+  let mut bad_int_err = ""
+  try {
+    ignore(ServeConfig::parse(["--port", "abc", "./www"]))
+  } catch {
+    err => bad_int_err = err.message()
+  }
+  assert_true(bad_int_err.contains("invalid integer"))
+
+  // Missing required positional raises ParseError
+  let mut missing_err = ""
+  try {
+    ignore(ServeConfig::parse(["--port", "8080"]))
+  } catch {
+    err => missing_err = err.message()
+  }
+  assert_true(missing_err.contains("root"))
+
+  // --version and --help return distinct ParseResult variants (not ParseError)
+  assert_true(
+    ServeConfig::parse_result(["--version"]) is Version("serve 0.2.0"),
+  )
+  assert_true(ServeConfig::parse_result(["--help"]) is Help(_))
+  assert_true(ServeConfig::parse_result(["./www"]) is Parsed(_))
+}
+
+///|
+#@cli.args(name="shift", about="Shift values", allow_negative_numbers=true)
+#derive(Eq, Debug)
+struct ShiftArgs {
+  #@cli.opt(short="d", default="-2.5", help="Delta offset")
+  delta : Double
+  #@cli.arg(help="Signed step", required=true)
+  step : Int
+}
+
+///|
+test "args_macro(wb): allow_negative_numbers parses negative opt and positional values" {
+  let s = ShiftArgs::parse(["-d", "-12.5", "-7"])
+  assert_eq(s, { delta: -12.5, step: -7, })
+  let expected : ParseResult[ShiftArgs] = .Parsed({ delta: -2.5, step: -3, })
+  assert_eq(ShiftArgs::parse_result(["-3"]), expected)
+}

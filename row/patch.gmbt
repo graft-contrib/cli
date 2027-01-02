@@ -1,0 +1,367 @@
+///|
+/// Idempotent `Option` lifting (`Nullable[T?]` stays `T?`, `Nullable[T]` becomes `T?`).
+pub type Nullable[T] = match T {
+  Option[U] => Option[U]
+  _ => Option[T]
+}
+
+///|
+/// Sparse optional-field patch row for any `NamedTuple` `R`.
+pub type RowPatch[R : NamedTuple] = @tuple.Map[R, Option[_]]
+
+///|
+/// Sparse optional-field patch row for any accessible `pub(all) struct` `T`.
+pub type Patch[T] = RowPatch[FromStruct[T]]
+
+///|
+/// Recursive partial row type over nested `NamedTuple`s.
+pub type DeepPartialRow[T] = match T {
+  #() => #()
+  #(K : V, ..Rest) => #(K : Nullable[DeepPartialRow[V]], ..DeepPartialRow[Rest])
+  _ => T
+}
+
+///|
+/// Recursive partial patch type for a nested `NamedTuple` or accessible struct `T`.
+pub type DeepPartial[T] = match T {
+  R : NamedTuple => DeepPartialRow[R]
+  _ => DeepPartialRow[FromStruct[T]]
+}
+
+///|
+/// Applies an optional-field `RowPatch[R]` onto `base`, overwriting each field
+/// whose patch entry is `Some(v)`.
+#graft.monomorph
+pub fn[R : NamedTuple] apply_patch(base : R, patch : RowPatch[R]) -> R {
+  #inline match R {
+    #() => {
+      let _ = base
+      let _ = patch
+      #()
+    }
+    #(K : V, ..Rest) => {
+      let (bv, brest) = @tuple.split_head(base)
+      let (pv, prest) = @tuple.split_head(patch)
+      let next : V = match pv {
+        Some(v) => v
+        None => bv
+      }
+      @tuple.cons_named[K](next, apply_patch[Rest](brest, prest))
+    }
+  }
+}
+
+///|
+/// Applies a sparse `Patch[T]` onto an accessible `pub(all) struct` `base`.
+#graft.monomorph
+pub fn[T] apply_struct_patch(base : T, patch : Patch[T]) -> T {
+  #inline match FromStruct[T] {
+    R : NamedTuple =>
+      @tuple.to_struct[T](apply_patch[R](@tuple.from_struct(base), patch))
+    _ =>
+      @graft.compile_error!(
+        "apply_struct_patch requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+fn[K : Label, V : @cli.ArgValue] extract_patch_field(
+  r : MatchReader,
+) -> CheckedCliField[K, V]? raise @cli.ParseError {
+  let k = @tuple.label_name[K]()
+  #inline match CheckedCliField[K, V] {
+    Bool => r.patch_flag(k)
+    U? => r.patch_opt(k)
+    Array[U] => r.patch_many(k)
+    _ => r.patch_scalar(k)
+  }
+}
+
+///|
+fn[R : NamedTuple] extract_row_patch_reader(
+  r : MatchReader,
+) -> RowPatch[R] raise @cli.ParseError where All[R, @cli.ArgValue] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let val : V? = extract_patch_field[K, V](r)
+      let rest : RowPatch[Rest] = extract_row_patch_reader[Rest](r)
+      @tuple.cons_named[K](val, rest)
+    }
+  }
+}
+
+///|
+/// Builds a CLI override `@cli.Command` for `NamedTuple` row `R` where every
+/// option is optional and `Bool` flags are negatable (`--flag` / `--no-flag`).
+#graft.monomorph
+pub fn[R : NamedTuple] command_for_row_patch(
+  name : String,
+  about~ : String = "",
+  env_prefix~ : String = "",
+  bind_env~ : Bool = false,
+) -> @cli.Command where All[R, @cli.ArgValue] {
+  let ctx = OptCtx::new(patch=true, env_prefix~, bind_env~)
+  add_row_opts[R](@cli.Command::new(name, about), ctx)
+}
+
+///|
+/// Parses `argv` into a sparse `RowPatch[R]` where omitted flags yield
+/// `None` and supplied flags (including `--no-<flag>`) yield `Some(value)`.
+#graft.monomorph
+pub fn[R : NamedTuple] parse_row_patch(
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> RowPatch[R] raise @cli.ParseError where All[R, @cli.ArgValue] {
+  let cmd = command_for_row_patch[R](
+    name,
+    about~,
+    env_prefix~,
+    bind_env=env is Some(_),
+  )
+  parse_cmd_matched(cmd, argv, env?, r => extract_row_patch_reader[R](r))
+}
+
+///|
+/// Parses `argv` into a sparse `Patch[T]` for any accessible `pub(all) struct` `T`.
+#graft.monomorph
+pub fn[T] parse_struct_patch(
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> Patch[T] raise @cli.ParseError where All[FromStruct[T], @cli.ArgValue] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => parse_row_patch[R](argv, name~, about~, env?, env_prefix~)
+    _ =>
+      @graft.compile_error!(
+        "parse_struct_patch requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}
+
+///|
+/// Parses sparse CLI overrides from `argv` and merges them onto a base
+/// `NamedTuple` configuration `base` via `apply_patch`.
+#graft.monomorph
+pub fn[R : NamedTuple] merge_row_overrides(
+  base : R,
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> R raise @cli.ParseError where All[R, @cli.ArgValue] {
+  let patch : RowPatch[R] = parse_row_patch[R](
+    argv,
+    name~,
+    about~,
+    env?,
+    env_prefix~,
+  )
+  apply_patch[R](base, patch)
+}
+
+///|
+/// Parses sparse CLI overrides from `argv` into `Patch[T]` and merges
+/// them onto config-file value `base : T` via `apply_struct_patch`.
+#graft.monomorph
+pub fn[T] merge_cli_overrides(
+  base : T,
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> T raise @cli.ParseError where All[FromStruct[T], @cli.ArgValue] {
+  let patch : Patch[T] = parse_struct_patch[T](
+    argv,
+    name~,
+    about~,
+    env?,
+    env_prefix~,
+  )
+  apply_struct_patch[T](base, patch)
+}
+
+///|
+fn[R : NamedTuple] add_deep_row_opts(
+  cmd : @cli.Command,
+  ctx : OptCtx,
+) -> @cli.Command {
+  #inline match R {
+    #() => cmd
+    #(K : V, ..Rest) => {
+      let k = @tuple.label_name[K]()
+      let next = #inline match CheckedDeepCliField[K, V] {
+        Sub : NamedTuple => add_deep_row_opts[Sub](cmd, ctx.child(k))
+        Bool => ctx.flag(cmd, k)
+        U? => ctx.opt(cmd, k, (None : U?))
+        Array[U] => ctx.many(cmd, k, (None : U?))
+        _ => ctx.req(cmd, k, (None : V?))
+      }
+      add_deep_row_opts[Rest](next, ctx)
+    }
+  }
+}
+
+///|
+/// Builds a recursive CLI override `@cli.Command` for nested `NamedTuple`
+/// config rows, flattening nested sections into kebab-case flags (e.g.
+/// `server.port` -> `--server-port`, `server.tls` -> `--[no-]server-tls`).
+#graft.monomorph
+pub fn[R : NamedTuple] command_for_deep_row(
+  name : String,
+  about~ : String = "",
+  env_prefix~ : String = "",
+  bind_env~ : Bool = false,
+) -> @cli.Command {
+  let ctx = OptCtx::new(patch=true, env_prefix~, bind_env~)
+  add_deep_row_opts[R](@cli.Command::new(name, about), ctx)
+}
+
+///|
+fn[R : NamedTuple] extract_deep_row_patch(
+  r : MatchReader,
+) -> DeepPartialRow[R] raise @cli.ParseError {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let k = @tuple.label_name[K]()
+      let val : Nullable[DeepPartialRow[V]] = #inline match CheckedDeepCliField[K, V] {
+        Sub : NamedTuple => Some(extract_deep_row_patch[Sub](r.child(k)))
+        Bool => r.patch_flag(k)
+        U? => r.patch_scalar(k)
+        Array[U] => r.patch_many(k)
+        _ => r.patch_scalar(k)
+      }
+      let rest = extract_deep_row_patch[Rest](r)
+      @tuple.cons_named[K](val, rest)
+    }
+  }
+}
+
+///|
+/// Parses nested CLI flags into a recursive `DeepPartial[R]` patch.
+#graft.monomorph
+pub fn[R : NamedTuple] parse_deep_row_patch(
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> DeepPartial[R] raise @cli.ParseError {
+  let cmd = command_for_deep_row[R](
+    name,
+    about~,
+    env_prefix~,
+    bind_env=env is Some(_),
+  )
+  parse_cmd_matched(cmd, argv, env?, r => extract_deep_row_patch[R](r))
+}
+
+///|
+fn[V] apply_deep_field(base : V, patch : Nullable[DeepPartialRow[V]]) -> V {
+  #inline match V {
+    Sub : NamedTuple =>
+      match patch {
+        Some(sub_p) => apply_deep_patch[Sub](base, sub_p)
+        None => base
+      }
+    U? =>
+      match patch {
+        Some(v) => Some(v)
+        None => base
+      }
+    _ =>
+      match patch {
+        Some(v) => v
+        None => base
+      }
+  }
+}
+
+///|
+/// Recursively merges a `DeepPartial[R]` patch onto a base nested
+/// `NamedTuple` configuration `base`.
+#graft.monomorph
+pub fn[R : NamedTuple] apply_deep_patch(base : R, patch : DeepPartial[R]) -> R {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (bv, brest) = @tuple.split_head(base)
+      let (pv, prest) = @tuple.split_head(patch)
+      let merged_v : V = apply_deep_field[V](bv, pv)
+      let merged_rest : Rest = apply_deep_patch[Rest](brest, prest)
+      @tuple.cons_named[K](merged_v, merged_rest)
+    }
+  }
+}
+
+///|
+/// Parses nested CLI overrides (e.g. `--server-port 9090 --no-server-tls`)
+/// into `DeepPartial[R]` and deep-merges them onto `base : R`.
+#graft.monomorph
+pub fn[R : NamedTuple] merge_deep_cli_overrides(
+  base : R,
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> R raise @cli.ParseError {
+  let patch = parse_deep_row_patch[R](argv, name~, about~, env?, env_prefix~)
+  apply_deep_patch[R](base, patch)
+}
+
+///|
+/// Parses sparse CLI and ambient environment overrides (`using (env : CliEnv)`)
+/// and merges them onto config-file value `base : T` with precedence
+/// `base < env < argv`.
+#graft.monomorph
+pub fn[T] merge_cli_overrides_with_env(
+  base : T,
+  argv : Array[String],
+  name : String,
+) using (
+  env : CliEnv,
+) -> T raise @cli.ParseError where All[FromStruct[T], @cli.ArgValue] {
+  merge_cli_overrides(base, argv, name~, env=env.lookup, env_prefix=env.prefix)
+}
+
+///|
+/// Projects an accessible `pub(all) struct` `T` (whose fields may contain
+/// nested `NamedTuple` config sections) via `FromStruct[T]`, deep-merges CLI
+/// overrides via `DeepPartial[T]`, and reconstructs `T`.
+#graft.monomorph
+pub fn[T] merge_deep_struct_overrides(
+  base : T,
+  argv : Array[String],
+  name~ : String = "cli",
+  about~ : String = "",
+  env? : (String) -> String?,
+  env_prefix~ : String = "",
+) -> T raise @cli.ParseError {
+  #inline match FromStruct[T] {
+    R : NamedTuple =>
+      @tuple.to_struct[T](
+        merge_deep_cli_overrides[R](
+          @tuple.from_struct(base),
+          argv,
+          name~,
+          about~,
+          env?,
+          env_prefix~,
+        ),
+      )
+    _ =>
+      @graft.compile_error!(
+        "merge_deep_struct_overrides requires an accessible record struct whose FromStruct[T] is a NamedTuple",
+      )
+  }
+}

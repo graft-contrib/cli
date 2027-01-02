@@ -1,0 +1,567 @@
+///|
+priv type TestCtx = #(pkg_name : String, item_pub : Bool)
+
+///|
+priv type RejectCase = #(
+  name : String,
+  fields : Array[@elab.FieldView],
+  raw_body : String,
+  expected_err : String,
+)
+
+///|
+priv type PrefixCase = #(
+  pkg_name : String,
+  item_pub : Bool,
+  name : String,
+  fields : Array[@elab.FieldView],
+  raw_body : String,
+  must_contain : Array[String],
+  must_omit : Array[String],
+)
+
+///|
+fn decl_out_debug(out : @elab.DeclOut) -> String {
+  match out {
+    Items(items~, ..) | Replace(items) => items.render_debug()
+  }
+}
+
+///|
+fn field(
+  name : String,
+  ty : @elab.Ty,
+  attrs~ : Array[(String, String)] = [],
+) -> @elab.FieldView {
+  let avs : Array[@elab.AttrView] = []
+  for pair in attrs {
+    let raw_name = pair.0
+    let (pkg, attr_name) = if raw_name.has_prefix("@cli.") {
+      ("cli", raw_name.clamped_view(start=5, end=raw_name.length()).to_owned())
+    } else {
+      ("", raw_name)
+    }
+    let span = @elab.Span::new(
+      VirtualPart(site_id=1, part_idx=0),
+      0,
+      pair.1.length(),
+    )
+    avs.push(
+      {
+        pkg,
+        name: attr_name,
+        is_macro: !pkg.is_empty(),
+        args: @elab.Syntax::from_raw(pair.1, kind=AttrArgs, span~),
+        span,
+      },
+    )
+  }
+  {
+    name,
+    ty,
+    mutable: false,
+    vis: Default,
+    attrs: avs,
+    doc: "",
+    span: @elab.Span::empty(),
+  }
+}
+
+///|
+fn make_args_site(
+  name : String,
+  fields : Array[@elab.FieldView],
+  raw_body~ : String = "",
+  type_params~ : Array[String] = [],
+) using (tctx : TestCtx) -> @elab.DeclSite {
+  let #(pkg_name~, item_pub~) = tctx
+  let span = @elab.Span::new(
+    VirtualPart(site_id=1, part_idx=0),
+    0,
+    raw_body.length(),
+  )
+  let target : @elab.DeclView = Struct(
+    {
+      name,
+      pkg: pkg_name,
+      vis: if item_pub { Pub } else { Private },
+      type_params,
+      fields,
+      attrs: [],
+      doc: "",
+      span: @elab.Span::empty(),
+    },
+  )
+  Attr(
+    macro_alias="cli",
+    name="args",
+    target~,
+    args=@elab.Syntax::from_raw(raw_body, kind=AttrArgs, span~),
+    span~,
+  )
+}
+
+///|
+fn arr_ty(inner : @elab.Ty) -> @elab.Ty {
+  Named(@elab.TypeRef::new("", "Array"), [inner])
+}
+
+///|
+fn run_args(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> Result[@elab.DeclOut, @elab.Diag] {
+  Ok(@macros.elab_args(ctx, site)) catch {
+    @elab.ElabFail::Failed(d) => Err(d)
+    @elab.ElabFail::Postponed(_, _, _, reason) =>
+      Err(@elab.Diag::error("postponed: \{reason}"))
+    @elab.ElabFail::StaleHandle(msg) =>
+      Err(@elab.Diag::error("stale handle: \{msg}"))
+    @elab.ElabFail::PostponedType(_, _, reason) =>
+      Err(@elab.Diag::error("postponed type: \{reason}"))
+    @elab.ElabFail::PostponedMeta(_, _, _, _, reason) =>
+      Err(@elab.Diag::error("postponed meta: \{reason}"))
+  }
+}
+
+///|
+test "macros: #@cli.args generates command, from_matches, and parse for opts, flags, and positional args" {
+  given tctx : TestCtx = #(pkg_name = "demo/app", item_pub = true)
+  let ctx = @elab.DeclCtx::mock(pkg_name="demo/app")
+
+  let site = make_args_site(
+    "ServeArgs",
+    [
+      field(
+        "port",
+        Prim(Int),
+        attrs=[
+          (
+            "@cli.opt",
+            "short=\"p\", long=\"port\", default=\"8080\", env=\"PORT\", help=\"Listen port\"",
+          ),
+        ],
+      ),
+      field(
+        "host",
+        Prim(String),
+        attrs=[("@cli.opt", "default=\"127.0.0.1\", help=\"Bind host\"")],
+      ),
+      field(
+        "timeout",
+        Prim(Double),
+        attrs=[("@cli.opt", "default=\"30.5\", help=\"Timeout seconds\"")],
+      ),
+      field(
+        "max_bytes",
+        Prim(Int64),
+        attrs=[("@cli.opt", "default=\"1048576\", help=\"Max body\"")],
+      ),
+      field(
+        "config",
+        Option(Prim(String)),
+        attrs=[("@cli.opt", "short=\"c\", help=\"Config path\"")],
+      ),
+      field(
+        "workers",
+        Option(Prim(Int)),
+        attrs=[("@cli.opt", "short=\"w\", help=\"Worker count\"")],
+      ),
+      field(
+        "headers",
+        arr_ty(Prim(String)),
+        attrs=[("@cli.opt", "short=\"H\", help=\"Extra header\"")],
+      ),
+      field(
+        "verbose",
+        Prim(Bool),
+        attrs=[
+          ("@cli.flag", "short=\"v\", long=\"verbose\", help=\"Verbose logs\""),
+        ],
+      ),
+      field(
+        "input",
+        Prim(String),
+        attrs=[("@cli.arg", "help=\"Input file\", required=true")],
+      ),
+      field(
+        "extra",
+        arr_ty(Prim(String)),
+        attrs=[("@cli.arg", "help=\"Extra files\", required=false")],
+      ),
+    ],
+    raw_body="name=\"serve\", about=\"Start HTTP server\", version=\"1.2.3\"",
+  )
+  let out = @macros.elab_args(ctx, site)
+  let code = decl_out_debug(out)
+  let expected_snippets = [
+    "pub fn ServeArgs::command() -> @cli.Command",
+    "@cli.Command::new(\"serve\", \"Start HTTP server\", version=\"1.2.3\", include_version=true)",
+    ".opt(@cli.Opt::value(\"port\", \"Listen port\", \"PORT\", short=\"p\", default_val=\"8080\", env_var=\"PORT\"))",
+    ".opt(@cli.Opt::value(\"headers\", \"Extra header\", \"HEADERS\", short=\"H\", multiple=true))",
+    ".opt(@cli.Opt::flag(\"verbose\", \"Verbose logs\", short=\"v\"))",
+    ".arg(@cli.Arg::new(\"input\", \"Input file\", required=true))",
+    ".arg(@cli.Arg::new(\"extra\", \"Extra files\", multiple=true))",
+    "pub fn ServeArgs::from_matches(m : @cli.Matches) -> ServeArgs raise @cli.ParseError",
+    "pub fn ServeArgs::parse(argv : Array[String], env? : (String) -> String?) -> ServeArgs raise @cli.ParseError",
+    "guard m.get_i32(\"port\") is Some(port)",
+    "guard m.get_i64(\"max-bytes\") is Some(max_bytes)",
+    "guard m.get_double(\"timeout\") is Some(timeout)",
+    "let config = m.get_one(\"config\")",
+    "let workers = m.get_i32(\"workers\")",
+    "let headers = m.get_many(\"headers\")",
+    "let verbose = m.has_flag(\"verbose\")",
+    "guard m.arg(\"input\") is Some(input)",
+    "let extra = m.args(\"extra\")",
+  ]
+  for snippet in expected_snippets {
+    assert_true(code.contains(snippet))
+  }
+}
+
+///|
+test "macros: #@cli.args package prefix scoping (graft-contrib/cli vs downstream */cli vs pkg override)" {
+  let cases : Array[PrefixCase] = [
+    #(
+      pkg_name = "graft-contrib/cli",
+      item_pub = false,
+      name = "MyTool",
+      fields = [
+        field("dry_run", Prim(Bool)),
+        field("output_dir", Option(Prim(String))),
+      ],
+      raw_body = "",
+      must_contain = [
+        "fn MyTool::command() -> Command",
+        "Command::new(\"my-tool\", \"\")",
+        "Opt::flag(\"dry-run\", \"\")",
+        "Opt::value(\"output-dir\", \"\", \"OUTPUT_DIR\")",
+      ],
+      must_omit = ["@cli."],
+    ),
+    #(
+      pkg_name = "graft-lang/graft/cli",
+      item_pub = true,
+      name = "GraftCli",
+      fields = [
+        field("verbose", Prim(Bool)),
+        field("target", Option(Prim(String))),
+      ],
+      raw_body = "name=\"graft\"",
+      must_contain = [
+        "pub fn GraftCli::command() -> @cli.Command",
+        "@cli.Command::new(\"graft\", \"\")",
+        "@cli.Opt::flag(\"verbose\", \"\")",
+        "m : @cli.Matches",
+        "raise @cli.ParseError",
+      ],
+      must_omit = ["-> Command {"],
+    ),
+    #(
+      pkg_name = "graft-contrib/cli",
+      item_pub = true,
+      name = "CustomCli",
+      fields = [field("verbose", Prim(Bool))],
+      raw_body = "pkg=\"@mycli\"",
+      must_contain = ["-> @mycli.Command"],
+      must_omit = ["@cli."],
+    ),
+  ]
+  for c in cases {
+    let #(
+      pkg_name~,
+      item_pub~,
+      name~,
+      fields~,
+      raw_body~,
+      must_contain~,
+      must_omit~,
+    ) = c
+    given tctx : TestCtx = #(pkg_name~, item_pub~)
+    let ctx = @elab.DeclCtx::mock(pkg_name~)
+    let code = decl_out_debug(
+      @macros.elab_args(ctx, make_args_site(name, fields, raw_body~)),
+    )
+    for s in must_contain {
+      assert_true(code.contains(s))
+    }
+    for s in must_omit {
+      assert_eq(code.contains(s), false)
+    }
+  }
+}
+
+///|
+test "macros: #@cli.args rejects invalid targets, conflicting attrs, bad types, duplicates, and misordered multi-arg" {
+  given tctx : TestCtx = #(pkg_name = "demo/app", item_pub = true)
+  let ctx = @elab.DeclCtx::mock(pkg_name="demo/app")
+
+  let enum_site : @elab.DeclSite = Attr(
+    macro_alias="cli",
+    name="args",
+    target=Enum(
+      {
+        name: "Mode",
+        pkg: "demo/app",
+        vis: Pub,
+        is_error: false,
+        type_params: [],
+        variants: [],
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    ),
+    args=@elab.Syntax::empty(),
+    span=@elab.Span::empty(),
+  )
+  assert_true(run_args(ctx, enum_site) is Err(_))
+
+  let gen_site = make_args_site(
+    "BoxArgs",
+    [field("a", Prim(String))],
+    type_params=["T"],
+  )
+  assert_true(run_args(ctx, gen_site) is Err(_))
+
+  let reject_cases : Array[RejectCase] = [
+    #(
+      name = "BadOpt",
+      fields = [
+        field("verbose", Prim(Bool), attrs=[("@cli.opt", "short=\"v\"")]),
+      ],
+      raw_body = "",
+      expected_err = "use #@cli.flag",
+    ),
+    #(
+      name = "BadFlag",
+      fields = [
+        field("name", Prim(String), attrs=[("@cli.flag", "short=\"n\"")]),
+      ],
+      raw_body = "",
+      expected_err = "requires type Bool",
+    ),
+    #(
+      name = "DupShort",
+      fields = [
+        field(
+          "port",
+          Prim(Int),
+          attrs=[("@cli.opt", "short=\"p\", default=\"80\"")],
+        ),
+        field(
+          "path",
+          Option(Prim(String)),
+          attrs=[("@cli.opt", "short=\"p\"")],
+        ),
+      ],
+      raw_body = "",
+      expected_err = "duplicate short option '-p'",
+    ),
+    #(
+      name = "BadPos",
+      fields = [
+        field("files", arr_ty(Prim(String)), attrs=[("@cli.arg", "")]),
+        field("out", Prim(String), attrs=[("@cli.arg", "")]),
+      ],
+      raw_body = "",
+      expected_err = "must be the last #@cli.arg",
+    ),
+    #(
+      name = "NoDef",
+      fields = [
+        field("port", Prim(Int), attrs=[("@cli.opt", "required=false")]),
+      ],
+      raw_body = "",
+      expected_err = "must provide default",
+    ),
+    #(
+      name = "BadIntDef",
+      fields = [
+        field("port", Prim(Int), attrs=[("@cli.opt", "default=\"eighty\"")]),
+      ],
+      raw_body = "",
+      expected_err = "invalid integer default",
+    ),
+    #(
+      name = "BadDblDef",
+      fields = [
+        field(
+          "rate",
+          Prim(Double),
+          attrs=[("@cli.opt", "default=\"not-a-float\"")],
+        ),
+      ],
+      raw_body = "",
+      expected_err = "invalid floating-point default",
+    ),
+    #(
+      name = "HelpClash",
+      fields = [field("help", Prim(Bool))],
+      raw_body = "",
+      expected_err = "built-in '--help'",
+    ),
+    #(
+      name = "HelpShortClash",
+      fields = [
+        field(
+          "host",
+          Option(Prim(String)),
+          attrs=[("@cli.opt", "short=\"h\"")],
+        ),
+      ],
+      raw_body = "",
+      expected_err = "built-in '-h'",
+    ),
+    #(
+      name = "VerClash",
+      fields = [field("version", Prim(Bool))],
+      raw_body = "version=\"1.0.0\"",
+      expected_err = "built-in '--version'",
+    ),
+    #(
+      name = "VerShortClash",
+      fields = [
+        field("verbose", Prim(Bool), attrs=[("@cli.flag", "short=\"V\"")]),
+      ],
+      raw_body = "version=\"1.0.0\"",
+      expected_err = "built-in '-V'",
+    ),
+    #(
+      name = "ReqAndDef",
+      fields = [
+        field(
+          "port",
+          Prim(Int),
+          attrs=[("@cli.opt", "required=true, default=\"8080\"")],
+        ),
+      ],
+      raw_body = "",
+      expected_err = "both required=true and default",
+    ),
+    #(
+      name = "BadPossibleDefault",
+      fields = [
+        field(
+          "color",
+          Prim(String),
+          attrs=[
+            (
+              "@cli.opt",
+              "default=\"invalid\", possible_values=\"auto,always,never\"",
+            ),
+          ],
+        ),
+      ],
+      raw_body = "",
+      expected_err = "not in possible_values",
+    ),
+  ]
+  for rc in reject_cases {
+    let #(name~, fields~, raw_body~, expected_err~) = rc
+    match run_args(ctx, make_args_site(name, fields, raw_body~)) {
+      Err(diag) => assert_true(diag.message.contains(expected_err))
+      Ok(_) => fail("expected failure for \{name}")
+    }
+  }
+
+  let neg_code = decl_out_debug(
+    @macros.elab_args(
+      ctx,
+      make_args_site(
+        "TempArgs",
+        [
+          field(
+            "offset",
+            Prim(Double),
+            attrs=[("@cli.opt", "default=\"-2.5e1\"")],
+          ),
+        ],
+        raw_body="allow_negative_numbers=true",
+      ),
+    ),
+  )
+  assert_true(neg_code.contains("allow_negative_numbers=true"))
+  assert_true(
+    neg_code.contains(
+      "pub fn TempArgs::parse_result(argv : Array[String], env? : (String) -> String?) -> @cli.ParseResult[TempArgs] raise @cli.ParseError",
+    ),
+  )
+
+  let comma_code = decl_out_debug(
+    @macros.elab_args(
+      ctx,
+      make_args_site(
+        "CommaHelp",
+        [
+          field(
+            "mode",
+            Prim(String),
+            attrs=[
+              (
+                "@cli.opt",
+                "default=\"fast\", help=\"Mode: fast, safe, or strict\"",
+              ),
+            ],
+          ),
+        ],
+      ),
+    ),
+  )
+  assert_true(comma_code.contains("Mode: fast, safe, or strict"))
+
+  let hovers : Array[@elab.HoverTip] = []
+  let semtoks : Array[@elab.SemanticToken] = []
+  let ide_decl_ctx = @elab.DeclCtx::mock(pkg_name="demo/app", hovers~, semtoks~)
+  ignore(
+    @macros.elab_args(
+      ide_decl_ctx,
+      make_args_site(
+        "IdeArgs",
+        [field("verbose", Prim(Bool))],
+        raw_body="name=\"ide\", allow_negative_numbers=true",
+      ),
+    ),
+  )
+  assert_true(!semtoks.is_empty())
+  assert_true(!hovers.is_empty())
+
+  match run_args(
+    ctx,
+    make_args_site(
+      "BadBool",
+      [field("verbose", Prim(Bool))],
+      raw_body="allow_negative_numbers=maybe",
+    ),
+  ) {
+    Err(diag) => {
+      assert_eq(diag.span.start, 23)
+      assert_eq(diag.span.end, 28)
+    }
+    Ok(_) => fail("expected invalid bool diagnostic")
+  }
+
+  let ide_ctx = @elab.IdeCtx::mock(pkg_name="demo/app")
+  let ide_span = @elab.Span::new(VirtualPart(site_id=1, part_idx=0), 0, 6)
+  let ide_site : @elab.IdeSite = {
+    query: @elab.IdeQuery::Complete(trigger_char=""),
+    site_kind: "attr",
+    macro_alias: "cli",
+    name: "args",
+    delim: "(",
+    parts: [{ site_id: 1, part_idx: 0, text: "allow_", span: ide_span, }],
+    splices: [],
+    args: [],
+    raw_body: "allow_",
+    target_decl: None,
+    cursor_part_idx: 0,
+    cursor_offset: 6,
+    expected_ty: None,
+    locals: [],
+    span: ide_span,
+  }
+  let ide_out = @macros.ide_args(ide_ctx, ide_site)
+  assert_true(
+    ide_out.completions.any(fn(c) { c.label == "allow_negative_numbers" }),
+  )
+}

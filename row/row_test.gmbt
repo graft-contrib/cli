@@ -1,0 +1,500 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct ServeCfg {
+  host : String
+  port : Int32
+  timeout : Double
+  max_bytes : Int64
+  verbose : Bool
+  config : String?
+  tags : Array[String]
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct PortNum {
+  value : Int32
+}
+
+///|
+pub impl @cli.ArgValue for PortNum with parse_cli(raw) {
+  match @cli.parse_i32(raw) {
+    Some(v) if v >= 1 && v <= 65535 => Some({ value: v, })
+    _ => None
+  }
+}
+
+///|
+pub impl @cli.ArgValue for PortNum with cli_value_parser(_witness) {
+  @cli.ValueParser::RangeI32(1, 65535)
+}
+
+///|
+pub impl @cli.ArgValue for PortNum with cli_type_name(_witness) {
+  "PORT"
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct ServiceCfg {
+  bind : String
+  port : PortNum
+  tls : Bool
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct NestedAppCfg {
+  name : String
+  server : #(host : String, port : Int32, tls : Bool)
+  log : #(level : String, file : String?)
+}
+
+///|
+fn format_greeting(who : String, times : Int32, shout : Bool) -> String {
+  let base = if shout { "HELLO \{who}!" } else { "hello \{who}" }
+  let parts : Array[String] = []
+  for _ in 0..<times {
+    parts.push(base)
+  }
+  parts.join(" ")
+}
+
+///|
+fn summarize_job(
+  target : String,
+  count : Int32,
+  label : String?,
+  extras : Array[String],
+) -> String {
+  let l = label.unwrap_or("default")
+  "\{target}:\{count}:\{l}:[\{extras.join(",")}]"
+}
+
+///|
+test "cli/row: parse_row, parse_struct, help_for_struct, and CliFieldKind Match Type" {
+  assert_eq(@row.cli_field_kind_name[Bool](), "flag")
+  assert_eq(@row.cli_field_kind_name[String?](), "optional")
+  assert_eq(@row.cli_field_kind_name[Array[Int32]](), "repeatable")
+  assert_eq(@row.cli_field_kind_name[Int32](), "required")
+  assert_eq(@row.placeholder_for("PORT"), "<PORT>")
+  assert_eq(@row.env_var_for("max-bytes", "", false), "")
+  assert_eq(@row.env_var_for("max-bytes", "", true), "MAX_BYTES")
+  assert_eq(@row.env_var_for("server-port", "app", false), "APP_SERVER_PORT")
+
+  let row_parsed = @row.parse_row[#(
+    host : String,
+    port : Int32,
+    verbose : Bool,
+    config : String?,
+    tags : Array[String],
+  )](
+    [
+      "--host",
+      "0.0.0.0",
+      "--port",
+      "9090",
+      "--verbose",
+      "--config",
+      "prod.clj",
+      "--tags",
+      "api",
+      "--tags",
+      "v2",
+    ],
+    name="srv",
+  )
+  assert_eq(row_parsed.host, "0.0.0.0")
+  assert_eq(row_parsed.port, 9090)
+  assert_eq(row_parsed.verbose, true)
+  assert_eq(row_parsed.config, Some("prod.clj"))
+  assert_eq(row_parsed.tags, ["api", "v2"])
+
+  let parsed = @row.parse_struct[ServeCfg](
+    [
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "8080",
+      "--timeout",
+      "15.5",
+      "--max-bytes",
+      "1048576",
+      "--tags",
+      "edge",
+      "--tags",
+      "tls",
+    ],
+    name="serve",
+    about="Run HTTP server",
+  )
+  assert_eq(
+    parsed,
+    {
+      host: "127.0.0.1",
+      port: 8080,
+      timeout: 15.5,
+      max_bytes: 1048576L,
+      verbose: false,
+      config: None,
+      tags: ["edge", "tls"],
+    },
+  )
+
+  let help = @row.help_for_struct[ServeCfg]("serve", about="Run HTTP server")
+  assert_true(help.contains("Run HTTP server"))
+  assert_true(help.contains("--host <STRING>"))
+  assert_true(help.contains("--port <INT>"))
+  assert_true(help.contains("--max-bytes <INT64>"))
+  assert_true(help.contains("--verbose"))
+  assert_true(help.contains("--config <STRING>"))
+
+  let env_help = @row.help_for_struct[ServiceCfg]("svc", env_prefix="SVC")
+  assert_true(env_help.contains("[env: SVC_BIND]"))
+  assert_true(env_help.contains("[env: SVC_PORT]"))
+  assert_true(env_help.contains("[env: SVC_TLS]"))
+
+  // ParseResult keeps --help and --version distinct from ParseError
+  assert_true(
+    @row.parse_struct_result[ServeCfg](
+      ["--version"],
+      name="serve",
+      version="2.0.0",
+      include_version=true,
+    ) is Version("serve 2.0.0"),
+  )
+  assert_true(
+    @row.parse_struct_result[ServeCfg](["--help"], name="serve") is Help(_),
+  )
+
+  // Custom user ArgValue type (PortNum) works with All[FromStruct[T], ArgValue].
+  let svc = @row.parse_struct[ServiceCfg](
+    ["--bind", "::1", "--port", "443", "--tls"],
+    name="svc",
+  )
+  assert_eq(svc, { bind: "::1", port: { value: 443, }, tls: true, })
+
+  let mut range_failed = false
+  try {
+    ignore(@row.parse_struct[ServiceCfg](["--bind", "::1", "--port", "70000"]))
+  } catch {
+    err => range_failed = err.message().contains("out of range")
+  }
+  assert_true(range_failed)
+
+  // parse_checked includes full usage and help_cmd from Matches
+  let cmd = @cli.Command::new("check", "Check").opt(
+    @cli.Opt::value("port", "Port", "<PORT>"),
+  )
+  guard cmd.parse(["--port", "not-a-port"]) is Matched(m) else {
+    fail("expected Matched")
+  }
+  let mut checked_err : @cli.ParseError? = None
+  try {
+    let _ : PortNum = @row.parse_checked("not-a-port", "--port", m)
+  } catch {
+    err => checked_err = Some(err)
+  }
+  guard checked_err is Some(err) else { fail("expected parse_checked error") }
+  assert_true(err.message().contains("invalid PORT"))
+  assert_true(err.usage().contains("check [OPTIONS]"))
+  assert_eq(err.help_cmd(), "check --help")
+}
+
+///|
+test "cli/row: Fn[Args, R] typed command handler dispatch (run_with, run_with_named, run_with_struct_fields)" {
+  // Positional multi-param handler dispatch with Option and variadic Array
+  let res1 = @row.run_with[(String, Int32, String?, Array[String]), String](
+    ["build", "3", "release", "a.mbt", "b.mbt"],
+    summarize_job,
+    name="job",
+  )
+  assert_eq(res1, "build:3:release:[a.mbt,b.mbt]")
+
+  let res2 = @row.run_with[(String, Int32, String?, Array[String]), String](
+    ["check", "1"],
+    summarize_job,
+    name="job",
+  )
+  assert_eq(res2, "check:1:default:[]")
+
+  // Positional env fallback with CLI override precedence
+  let job_env : Map[String, String] = {
+    "JOB_ARG0": "lint",
+    "JOB_ARG1": "5",
+    "JOB_ARG2": "ci",
+  }
+  let res_env = @row.run_with[(String, Int32, String?, Array[String]), String](
+    ["test"],
+    summarize_job,
+    name="job",
+    env=k => job_env.get(k),
+    env_prefix="JOB",
+  )
+  assert_eq(res_env, "test:5:ci:[]")
+
+  // Named-flag multi-param handler dispatch (zero struct, zero manual unpacking)
+  let greeted = @row.run_with_named[#(
+    who : String,
+    times : Int32,
+    shout : Bool,
+  ), String](["--who", "graft", "--times", "2", "--shout"], format_greeting)
+  assert_eq(greeted, "HELLO graft! HELLO graft!")
+
+  let quiet = @row.run_with_named[#(
+    who : String,
+    times : Int32,
+    shout : Bool,
+  ), String](["--who", "moon", "--times", "1"], format_greeting)
+  assert_eq(quiet, "hello moon")
+
+  // Struct-projected multi-param dispatch
+  let svc_desc = @row.run_with_struct_fields[ServiceCfg, String](
+    ["--bind", "0.0.0.0", "--port", "8443", "--tls"],
+    fn(bind : String, port : PortNum, tls : Bool) -> String {
+      let proto = if tls { "https" } else { "http" }
+      "\{proto}://\{bind}:\{port.value}"
+    },
+  )
+  assert_eq(svc_desc, "https://0.0.0.0:8443")
+}
+
+///|
+test "cli/row: Patch[T] & DeepPartial[T] config-file + env + CLI-override merging" {
+  // Flat struct override merging via Patch[ServeCfg]
+  let file_cfg : ServeCfg = {
+    host: "127.0.0.1",
+    port: 8080,
+    timeout: 30.0,
+    max_bytes: 1024L,
+    verbose: true,
+    config: Some("/etc/app.clj"),
+    tags: ["base"],
+  }
+  // Override only port and negate --no-verbose; all other config-file values survive.
+  let merged = @row.merge_cli_overrides(
+    file_cfg,
+    ["--port", "9090", "--no-verbose", "--tags", "cli1", "--tags", "cli2"],
+    name="serve",
+  )
+  assert_eq(
+    merged,
+    {
+      host: "127.0.0.1",
+      port: 9090,
+      timeout: 30.0,
+      max_bytes: 1024L,
+      verbose: false,
+      config: Some("/etc/app.clj"),
+      tags: ["cli1", "cli2"],
+    },
+  )
+
+  // Empty CLI overrides leave base config untouched
+  let untouched = @row.merge_cli_overrides(file_cfg, [], name="serve")
+  assert_eq(untouched, file_cfg)
+
+  // 3-layer precedence: config base < env override < CLI override
+  let env_vars : Map[String, String] = {
+    "APP_HOST": "0.0.0.0",
+    "APP_PORT": "9000",
+    "APP_VERBOSE": "0",
+  }
+  let layered = @row.merge_cli_overrides(
+    file_cfg,
+    ["--port", "7070"],
+    name="serve",
+    env=k => env_vars.get(k),
+    env_prefix="APP",
+  )
+  assert_eq(layered.host, "0.0.0.0")
+  assert_eq(layered.port, 7070)
+  assert_eq(layered.verbose, false)
+  assert_eq(layered.timeout, 30.0)
+
+  // Nested DeepPartial[T] config-file + env + CLI-override merging.
+  let base_nested : NestedAppCfg = {
+    name: "gateway",
+    server: #(host = "127.0.0.1", port = 8080, tls = true),
+    log: #(level = "info", file = Some("/var/log/gw.log")),
+  }
+  let deep_env : Map[String, String] = {
+    "GW_SERVER_HOST": "10.0.0.2",
+    "GW_SERVER_PORT": "9090",
+    "GW_LOG_LEVEL": "warn",
+  }
+  let deep_merged = @row.merge_deep_struct_overrides(
+    base_nested,
+    [
+      "--server-port",
+      "443",
+      "--no-server-tls",
+      "--log-level",
+      "debug",
+      "--log-file",
+      "/var/log/override.log",
+    ],
+    name="gateway",
+    env=k => deep_env.get(k),
+    env_prefix="GW",
+  )
+  assert_eq(deep_merged.name, "gateway")
+  assert_eq(deep_merged.server.host, "10.0.0.2")
+  assert_eq(deep_merged.server.port, 443)
+  assert_eq(deep_merged.server.tls, false)
+  assert_eq(deep_merged.log.level, "debug")
+  assert_eq(deep_merged.log.file, Some("/var/log/override.log"))
+}
+
+///|
+test "cli/row: using/given CliEnv and Theme capability threading with real env resolution and CLI precedence" {
+  // Unprefixed CliEnv resolves BIND / PORT / TLS directly from environment
+  {
+    given env : @row.CliEnv = @row.CliEnv::from_map(
+      { "BIND": "0.0.0.0", "PORT": "8080", "TLS": "true" },
+    )
+    let from_env = @row.parse_struct_with_env[ServiceCfg]([], "svc")
+    assert_eq(from_env, { bind: "0.0.0.0", port: { value: 8080, }, tls: true, })
+  }
+
+  // Prefixed CliEnv resolves SVC_* with explicit CLI flag overriding env
+  {
+    given env : @row.CliEnv = @row.CliEnv::from_map(
+      { "SVC_BIND": "10.0.0.1", "SVC_PORT": "9443", "SVC_TLS": "1" },
+      prefix="SVC",
+    )
+    let overridden = @row.parse_struct_with_env[ServiceCfg](
+      ["--port", "8443"],
+      "svc",
+    )
+    assert_eq(
+      overridden,
+      { bind: "10.0.0.1", port: { value: 8443, }, tls: true, },
+    )
+    let row_env_parsed = @row.parse_row_with_env[#(
+      bind : String,
+      port : Int32,
+      tls : Bool,
+    )](["--port", "7443"], "svc")
+    assert_eq(row_env_parsed.bind, "10.0.0.1")
+    assert_eq(row_env_parsed.port, 7443)
+    assert_eq(row_env_parsed.tls, true)
+    let base_svc : ServiceCfg = {
+      bind: "127.0.0.1",
+      port: { value: 80, },
+      tls: false,
+    }
+    let merged_env = @row.merge_cli_overrides_with_env(
+      base_svc,
+      ["--port", "8443"],
+      "svc",
+    )
+    assert_eq(
+      merged_env,
+      { bind: "10.0.0.1", port: { value: 8443, }, tls: true, },
+    )
+  }
+
+  // Direct env= callback on parse_row with and without env_prefix
+  let row_env : Map[String, String] = {
+    "HOST": "env.local",
+    "PORT": "5050",
+    "VERBOSE": "yes",
+    "CONFIG": "/etc/row.clj",
+  }
+  let row_from_env = @row.parse_row[#(
+    host : String,
+    port : Int32,
+    verbose : Bool,
+    config : String?,
+  )](["--host", "cli.local"], name="row", env=k => row_env.get(k))
+  assert_eq(row_from_env.host, "cli.local")
+  assert_eq(row_from_env.port, 5050)
+  assert_eq(row_from_env.verbose, true)
+  assert_eq(row_from_env.config, Some("/etc/row.clj"))
+
+  // CliEnv::empty() and ambient Theme capability
+  given env : @row.CliEnv = @row.CliEnv::empty()
+  given theme : @cli.Theme = @cli.Theme::default(enabled=true)
+  let svc = @row.parse_struct_with_env[ServiceCfg](
+    ["--bind", "localhost", "--port", "3000"],
+    "svc",
+  )
+  assert_eq(svc, { bind: "localhost", port: { value: 3000, }, tls: false, })
+  let styled_help = @row.help_for_struct_themed[ServiceCfg](
+    "svc",
+    "Styled service CLI",
+  )
+  assert_true(styled_help.contains("\u{1b}["))
+  assert_true(styled_help.contains("--bind"))
+}
+
+///|
+test "cli/row: sparse RowPatch, merge_row_overrides, run_with_struct, and error diagnostics" {
+  // Sparse RowPatch returns None for omitted fields and Some(...) only for CLI overrides
+  let patch = @row.parse_row_patch[#(
+    host : String,
+    port : Int32,
+    debug : Bool,
+    tags : Array[String],
+  )](["--port", "4000", "--no-debug"])
+  assert_eq(patch.host, None)
+  assert_eq(patch.port, Some(4000))
+  assert_eq(patch.debug, Some(false))
+  assert_eq(patch.tags, None)
+
+  // merge_row_overrides merges sparse CLI overrides onto a NamedTuple base row
+  let base_row = #(host = "127.0.0.1", port = 8080, debug = true, tags = ["a"])
+  let merged_row = @row.merge_row_overrides(
+    base_row,
+    ["--port", "9000", "--no-debug"],
+  )
+  assert_eq(merged_row.host, "127.0.0.1")
+  assert_eq(merged_row.port, 9000)
+  assert_eq(merged_row.debug, false)
+  assert_eq(merged_row.tags, ["a"])
+
+  // merge_deep_cli_overrides works directly on nested NamedTuples
+  let nested = #(
+    api = #(host = "localhost", port = 3000),
+    cache = #(enabled = true, ttl = 60),
+  )
+  let nested_merged = @row.merge_deep_cli_overrides(
+    nested,
+    ["--api-host", "0.0.0.0", "--no-cache-enabled", "--cache-ttl", "120"],
+  )
+  assert_eq(nested_merged.api.host, "0.0.0.0")
+  assert_eq(nested_merged.api.port, 3000)
+  assert_eq(nested_merged.cache.enabled, false)
+  assert_eq(nested_merged.cache.ttl, 120)
+
+  // run_with_struct dispatches full struct to handler
+  let endpoint = @row.run_with_struct[ServiceCfg, String](
+    ["--bind", "127.0.0.1", "--port", "8080"],
+    fn(cfg) { "\{cfg.bind}:\{cfg.port.value}" },
+  )
+  assert_eq(endpoint, "127.0.0.1:8080")
+
+  // Missing required positional argument raises ParseError
+  let mut missing_pos = false
+  try {
+    ignore(@row.run_with[(String, Int32), Int32](["only-one"], fn(_s, n) { n }))
+  } catch {
+    err => missing_pos = err.message().contains("arg1")
+  }
+  assert_true(missing_pos)
+
+  // Invalid integer positional argument raises ParseError
+  let mut bad_pos_int = false
+  try {
+    ignore(
+      @row.run_with[(String, Int32), Int32](
+        ["ok", "not-an-int"],
+        fn(_s, n) { n },
+      ),
+    )
+  } catch {
+    err => bad_pos_int = err.message().contains("invalid integer")
+  }
+  assert_true(bad_pos_int)
+}

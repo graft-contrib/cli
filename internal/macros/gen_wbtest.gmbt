@@ -1,0 +1,259 @@
+///|
+priv type MacroCheck = #(
+  label : String,
+  res : Result[String, String],
+  snippets : Array[String],
+)
+
+///|
+fn mk_field(name : String, ty : @elab.Ty) -> @elab.FieldView {
+  {
+    name,
+    ty,
+    mutable: false,
+    vis: Default,
+    attrs: [],
+    doc: "",
+    span: @elab.Span::empty(),
+  }
+}
+
+///|
+fn mk_struct_site(
+  attr_name : String,
+  struct_name : String,
+  fields : Array[@elab.FieldView],
+) using (pkg : String) -> @elab.DeclSite {
+  Attr(
+    macro_alias="gen",
+    name=attr_name,
+    target=Struct(
+      {
+        name: struct_name,
+        pkg,
+        vis: Pub,
+        type_params: [],
+        fields,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    ),
+    args=@elab.Syntax::empty(),
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn mk_enum_site(
+  attr_name : String,
+  enum_name : String,
+  variants : Array[(String, Array[@elab.VariantFieldView])],
+) using (pkg : String) -> @elab.DeclSite {
+  let vs : Array[@elab.VariantView] = []
+  for pair in variants {
+    vs.push(
+      {
+        name: pair.0,
+        fields: pair.1,
+        tag: None,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    )
+  }
+  Attr(
+    macro_alias="gen",
+    name=attr_name,
+    target=Enum(
+      {
+        name: enum_name,
+        pkg,
+        vis: Pub,
+        is_error: false,
+        type_params: [],
+        variants: vs,
+        attrs: [],
+        doc: "",
+        span: @elab.Span::empty(),
+      },
+    ),
+    args=@elab.Syntax::empty(),
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn run_decl(
+  f : (@elab.DeclCtx, @elab.DeclSite) -> @elab.DeclOut raise @elab.ElabFail,
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> Result[String, String] {
+  let out = f(ctx, site) catch {
+    @elab.ElabFail::Failed(d) => return Err(d.message)
+    @elab.ElabFail::Postponed(_, _, _, reason) =>
+      return Err("postponed: \{reason}")
+    @elab.ElabFail::StaleHandle(msg) => return Err("stale handle: \{msg}")
+    @elab.ElabFail::PostponedType(_, _, reason) =>
+      return Err("postponed type: \{reason}")
+    @elab.ElabFail::PostponedMeta(_, _, _, _, reason) =>
+      return Err("postponed meta: \{reason}")
+  }
+  match out {
+    Items(items~, ..) | Replace(items) => Ok(items.render_debug())
+  }
+}
+
+///|
+fn assert_macro_checks(checks : Array[MacroCheck]) -> Unit raise {
+  for c in checks {
+    let #(label~, res~, snippets~) = c
+    let code = match res {
+      Ok(s) => s
+      Err(err) => fail("\{label} failed: \{err}")
+    }
+    for s in snippets {
+      if !code.contains(s) {
+        fail("\{label} missing expected snippet: \{s}")
+      }
+    }
+  }
+}
+
+///|
+test "internal/macros: ansi_palette, sgr_style, theme_painters, typed_getters, and arg_value_impls" {
+  given pkg : String = "graft-contrib/cli"
+  let ctx = @elab.DeclCtx::mock(pkg_name="graft-contrib/cli")
+
+  let byte_field : @elab.VariantFieldView = {
+    label: None,
+    ty: Prim(Byte),
+    mutable: false,
+    span: @elab.Span::empty(),
+  }
+  let ansi_site = mk_enum_site(
+    "ansi_palette",
+    "AnsiColor",
+    [
+      ("Black", []),
+      ("Red", []),
+      ("Green", []),
+      ("Yellow", []),
+      ("Blue", []),
+      ("Magenta", []),
+      ("Cyan", []),
+      ("White", []),
+      ("BrightBlack", []),
+      ("BrightRed", []),
+      ("BrightGreen", []),
+      ("BrightYellow", []),
+      ("BrightBlue", []),
+      ("BrightMagenta", []),
+      ("BrightCyan", []),
+      ("BrightWhite", []),
+      ("Indexed", [byte_field]),
+      ("Rgb", [byte_field, byte_field, byte_field]),
+    ],
+  )
+  let ansi_color_opt : @elab.Ty = Option(
+    Named(@elab.TypeRef::new("graft-contrib/cli/ansi", "AnsiColor"), []),
+  )
+  let style_site = mk_struct_site(
+    "sgr_style",
+    "Style",
+    [
+      mk_field("fg_color", ansi_color_opt),
+      mk_field("bg_color", ansi_color_opt),
+      mk_field("ul_color", ansi_color_opt),
+      mk_field("is_bold", Prim(Bool)),
+      mk_field("is_dim", Prim(Bool)),
+    ],
+  )
+  let style_ty : @elab.Ty = Named(
+    @elab.TypeRef::new("graft-contrib/cli/ansi", "Style"),
+    [],
+  )
+  let theme_site = mk_struct_site(
+    "theme_painters",
+    "Theme",
+    [
+      mk_field(
+        "level",
+        Named(@elab.TypeRef::new("graft-contrib/cli/ansi", "ColorLevel"), []),
+      ),
+      mk_field("header_style", style_ty),
+      mk_field("error_style", style_ty),
+    ],
+  )
+  let arg_val_site : @elab.DeclSite = ConstExpr(
+    macro_alias="gen",
+    name="arg_value_impls",
+    const_name="ArgValueBuiltinImpls",
+    is_pub=false,
+    delim="{",
+    args=[],
+    raw_body="String | Some(raw) | Str | STRING\nInt32 | parse_i32(raw) | Int32 | INT",
+    span=@elab.Span::empty(),
+  )
+
+  let checks : Array[MacroCheck] = [
+    #(
+      label = "ansi_palette",
+      res = run_decl(elab_ansi_palette, ctx, ansi_site),
+      snippets = [
+        "pub fn AnsiColor::from_ansi16",
+        "pub fn AnsiColor::to_rgb",
+        "BrightWhite => \"97\"",
+        "BrightWhite => \"107\"",
+        "BrightWhite => \"58;5;15\"",
+      ],
+    ),
+    #(
+      label = "sgr_style",
+      res = run_decl(elab_sgr_style, ctx, style_site),
+      snippets = [
+        "pub fn Style::fg",
+        "pub fn Style::underline_color",
+        "pub fn Style::bold",
+        "pub fn Style::dim",
+      ],
+    ),
+    #(
+      label = "theme_painters",
+      res = run_decl(elab_theme_painters, ctx, theme_site),
+      snippets = ["pub fn Theme::header", "pub fn Theme::error"],
+    ),
+    #(
+      label = "typed_getters",
+      res = run_decl(
+        elab_typed_getters,
+        ctx,
+        mk_struct_site("typed_getters", "Matches", []),
+      ),
+      snippets = ["pub fn Matches::get_i32", "pub fn Matches::arg_double"],
+    ),
+    #(
+      label = "arg_value_impls",
+      res = run_decl(elab_arg_value_impls, ctx, arg_val_site),
+      snippets = [
+        "pub impl ArgValue for String",
+        "pub impl[U : ArgValue] ArgValue for U?",
+        "pub impl[U : ArgValue] ArgValue for Array[U]",
+      ],
+    ),
+  ]
+  assert_macro_checks(checks)
+
+  let bad_arg_val : @elab.DeclSite = ConstExpr(
+    macro_alias="gen",
+    name="arg_value_impls",
+    const_name="ArgValueBuiltinImpls",
+    is_pub=false,
+    delim="{",
+    args=[],
+    raw_body="BrokenRowOnlyTwoCols | Str",
+    span=@elab.Span::empty(),
+  )
+  assert_true(run_decl(elab_arg_value_impls, ctx, bad_arg_val) is Err(_))
+}

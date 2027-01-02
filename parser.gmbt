@@ -1,0 +1,1117 @@
+///|
+priv type ParseCtx = #(
+  spec : Command,
+  help_spec : Command,
+  flags : Map[String, Int32],
+  values : Map[String, Array[String]],
+  opt_sources : Map[String, ValueSource],
+  cli_opt_seen : Map[String, Bool],
+  parent_sources : Map[String, ValueSource],
+)
+
+///|
+priv type SplitLongOpt = #(name : String, inline_val : String?)
+
+///|
+priv type PendingOptVal = #(opt : Opt, val : String)
+
+///|
+fn is_negative_number_token(tok : String) -> Bool {
+  let n = tok.length()
+  if n < 2 || tok.code_unit_at(0) != '-' {
+    return false
+  }
+  let mut i = 1
+  let mut seen_dot = false
+  let mut seen_digit = false
+  while i < n {
+    let ch = tok.code_unit_at(i)
+    if ch >= '0' && ch <= '9' {
+      seen_digit = true
+      i += 1
+    } else if ch == '.' && !seen_dot {
+      seen_dot = true
+      i += 1
+    } else if (ch == 'e' || ch == 'E') && seen_digit {
+      i += 1
+      if i < n && (tok.code_unit_at(i) == '+' || tok.code_unit_at(i) == '-') {
+        i += 1
+      }
+      if i >= n {
+        return false
+      }
+      while i < n {
+        let ec = tok.code_unit_at(i)
+        if ec >= '0' && ec <= '9' {
+          i += 1
+        } else {
+          return false
+        }
+      }
+      return true
+    } else {
+      return false
+    }
+  }
+  seen_digit
+}
+
+///|
+fn is_acceptable_next_opt_value(
+  tok : String,
+  opt : Opt,
+  spec : Command,
+) -> Bool {
+  if tok == "--" {
+    return false
+  }
+  if !tok.has_prefix("-") || tok == "-" {
+    return true
+  }
+  if opt.allow_hyphen_values {
+    return true
+  }
+  if spec.allow_negative_numbers && is_negative_number_token(tok) {
+    return true
+  }
+  false
+}
+
+///|
+fn current_arg_allows_hyphen(spec : Command, pos_count : Int32) -> Bool {
+  if spec.args.is_empty() ||
+    (spec.subcommand_required && !spec.subcommands.is_empty()) {
+    return false
+  }
+  let mut idx = 0
+  while idx < spec.args.length() {
+    let a = spec.args[idx]
+    if a.multiple {
+      return a.allow_hyphen_values
+    }
+    if idx == pos_count {
+      return a.allow_hyphen_values
+    }
+    idx += 1
+  }
+  false
+}
+
+///|
+/// Extracts a global `--color <WHEN>` or `--color=<WHEN>` flag while preserving
+/// arguments after `--`, raising a structured `ParseError` on failure.
+pub fn extract_color_arg(args : Array[String], cmd_path~ : String = "") -> (
+  @ansi.ColorMode,
+  Array[String],
+) raise ParseError {
+  let valid = ["auto", "always", "never"]
+  let usage = if cmd_path.is_empty() {
+    ""
+  } else {
+    "\{cmd_path} [OPTIONS] <COMMAND>"
+  }
+  let help_cmd = if cmd_path.is_empty() { "" } else { "\{cmd_path} --help" }
+  let mut mode : @ansi.ColorMode = .Auto
+  let rest : Array[String] = []
+  let mut after_sep = false
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    if after_sep {
+      rest.push(a)
+    } else if a == "--" {
+      after_sep = true
+      rest.push(a)
+    } else if a == "--color" {
+      guard i + 1 < args.length() &&
+        (!args[i + 1].has_prefix("-") || args[i + 1] == "-") else {
+        raise ParseError(
+          message="a value is required for '--color <WHEN>' but none was supplied",
+          tip="[possible values: \{valid.join(", ")}]",
+          usage~,
+          help_cmd~,
+        )
+      }
+      let raw = args[i + 1]
+      guard @ansi.ColorMode::parse(raw) is Some(m) else {
+        let tip = format_possible_values_tip(raw, valid)
+        raise ParseError(
+          message="invalid value '\{raw}' for '--color <WHEN>'",
+          tip~,
+          usage~,
+          help_cmd~,
+        )
+      }
+      mode = m
+      i += 1
+    } else if a.has_prefix("--color=") {
+      let raw = a.clamped_view(start=8).to_owned()
+      guard @ansi.ColorMode::parse(raw) is Some(m) else {
+        let tip = format_possible_values_tip(raw, valid)
+        raise ParseError(
+          message="invalid value '\{raw}' for '--color <WHEN>'",
+          tip~,
+          usage~,
+          help_cmd~,
+        )
+      }
+      mode = m
+    } else {
+      rest.push(a)
+    }
+    i += 1
+  }
+  (mode, rest)
+}
+
+///|
+/// Resolves a nested subcommand path, raising a detailed `ParseError` with
+/// typo suggestions and available subcommands on failure. Inherited
+/// `global=true` options are merged onto the resolved command.
+pub fn Command::resolve(
+  self : Command,
+  path : Array[String],
+) -> Command raise ParseError {
+  let mut cur = self
+  let mut inherited : Array[Opt] = []
+  for seg in path {
+    let cur_opts = merge_global_opts(cur.options, inherited)
+    inherited = collect_global_opts(cur_opts)
+    let mut found : Command? = None
+    for sc in cur.subcommands {
+      if sc.name == seg || sc.aliases.contains(seg) {
+        let norm = normalize_sub_path(cur.path, sc)
+        found = Some(
+          { ..norm, options: merge_global_opts(norm.options, inherited), },
+        )
+        break
+      }
+    }
+    guard found is Some(next) else {
+      raise unrecognized_subcommand_error(cur, seg)
+    }
+    cur = next
+  }
+  cur
+}
+
+///|
+fn push_val(
+  map : Map[String, Array[String]],
+  key : String,
+  val : String,
+) -> Unit {
+  match map.get(key) {
+    Some(arr) => arr.push(val)
+    None => map[key] = [val]
+  }
+}
+
+///|
+fn split_opt_values(raw : String, delimiter : String) -> Array[String] {
+  if delimiter.is_empty() {
+    return [raw]
+  }
+  let parts : Array[String] = []
+  for piece in raw.split(delimiter) {
+    parts.push(piece.to_owned())
+  }
+  parts
+}
+
+///|
+fn record_opt_value(opt : Opt, raw : String, source : ValueSource) using (
+  pctx : ParseCtx,
+) -> ParseError? {
+  let #(
+    help_spec~,
+    values~,
+    opt_sources~,
+    cli_opt_seen~,
+    parent_sources~,
+    ..
+  ) = pctx
+  let from_cli = source is Cli
+  let already_cli = cli_opt_seen.contains(opt.long) ||
+    parent_sources.get(opt.long) is Some(Cli)
+  if from_cli && already_cli && !opt.multiple && !opt.overrides_self {
+    return Some(
+      ParseError(
+        message="the argument '\{opt.long} \{opt.value_name}' cannot be used multiple times",
+        tip="",
+        usage=format_usage_plain(help_spec),
+        help_cmd=help_cmd_for(help_spec),
+      ),
+    )
+  }
+  let pieces = split_opt_values(raw, opt.value_delimiter)
+  for p in pieces {
+    if validate_possible_values(
+      opt.long,
+      p,
+      opt.possible_values,
+      help_spec,
+    ) is Some(err) {
+      return Some(err)
+    }
+    if validate_value_parser(opt.long, p, opt.value_parser, help_spec) is Some(
+      err
+    ) {
+      return Some(err)
+    }
+  }
+  if from_cli && opt.overrides_self && !opt.multiple {
+    values[opt.long] = []
+  }
+  for p in pieces {
+    push_val(values, opt.long, p)
+  }
+  if from_cli {
+    cli_opt_seen[opt.long] = true
+  }
+  opt_sources[opt.long] = source
+  None
+}
+
+///|
+fn set_flag_positive(opt : Opt) using (pctx : ParseCtx) -> Unit {
+  let #(flags~, opt_sources~, cli_opt_seen~, ..) = pctx
+  if opt.negatable {
+    let cur = flags.get(opt.long).unwrap_or(0)
+    flags[opt.long] = if cur <= 0 { 1 } else { cur + 1 }
+  } else {
+    flags[opt.long] = flags.get(opt.long).unwrap_or(0) + 1
+  }
+  cli_opt_seen[opt.long] = true
+  opt_sources[opt.long] = Cli
+}
+
+///|
+fn is_opt_active(
+  key : String,
+  active_opts : Array[Opt],
+  flags : Map[String, Int32],
+  opt_sources : Map[String, ValueSource],
+) -> Bool {
+  match find_opt_long(active_opts, key) {
+    Some(opt) =>
+      if opt.takes_value() {
+        match opt_sources.get(opt.long) {
+          Some(Cli | Env) => true
+          _ => false
+        }
+      } else {
+        flags.get(opt.long).unwrap_or(0) > 0
+      }
+    None =>
+      match opt_sources.get(key) {
+        Some(Cli | Env) =>
+          match flags.get(key) {
+            Some(c) => c > 0
+            None => true
+          }
+        _ => flags.get(key).unwrap_or(0) > 0
+      }
+  }
+}
+
+///|
+fn should_use_default_missing_value(
+  opt : Opt,
+  next_idx : Int32,
+  argv : Array[String],
+  positionals_empty : Bool,
+) using (pctx : ParseCtx) -> Bool {
+  let #(spec~, help_spec~, ..) = pctx
+  if next_idx >= argv.length() {
+    return true
+  }
+  let next_tok = argv[next_idx]
+  if !is_acceptable_next_opt_value(next_tok, opt, help_spec) {
+    return true
+  }
+  if positionals_empty &&
+    !spec.subcommands.is_empty() &&
+    find_subcmd(spec, next_tok) is Some(_) &&
+    !opt.possible_values.is_empty() &&
+    !opt.possible_values.contains(next_tok) {
+    return true
+  }
+  false
+}
+
+///|
+fn version_string_for(spec : Command) -> String {
+  if spec.version.is_empty() {
+    spec.name
+  } else {
+    "\{spec.name} \{spec.version}"
+  }
+}
+
+///|
+fn split_long_opt_token(tok : String) -> SplitLongOpt {
+  match tok.find("=") {
+    Some(eq) =>
+      #(
+        name = tok.clamped_view(start=0, end=eq).to_owned(),
+        inline_val = Some(tok.clamped_view(start=eq + 1).to_owned()),
+      )
+    None => #(name = tok, inline_val = None)
+  }
+}
+
+///|
+fn parse_with_globals(
+  spec : Command,
+  argv : Array[String],
+  inherited : Array[Opt],
+  parent_flags : Map[String, Int32],
+  parent_values : Map[String, Array[String]],
+  parent_sources : Map[String, ValueSource],
+  env : (String) -> String?,
+) -> ParseOutcome raise ParseError {
+  let active_opts = merge_global_opts(spec.options, inherited)
+  let help_spec = { ..spec, options: active_opts, }
+  if spec.arg_required_else_help && argv.is_empty() {
+    return Help(help_spec)
+  }
+  let globals_for_child = collect_global_opts(active_opts)
+
+  let flags : Map[String, Int32] = Map([])
+  let values : Map[String, Array[String]] = Map([])
+  let opt_sources : Map[String, ValueSource] = Map([])
+  let cli_opt_seen : Map[String, Bool] = Map([])
+  let positionals : Array[String] = []
+  let remaining : Array[String] = []
+  let mut subcommand : String? = None
+  let mut child : Matches? = None
+
+  given diag_ctx : DiagCtx = #(spec = help_spec, active_opts~)
+  given pctx : ParseCtx = #(
+    spec~,
+    help_spec~,
+    flags~,
+    values~,
+    opt_sources~,
+    cli_opt_seen~,
+    parent_sources~,
+  )
+
+  let mut after_sep = false
+  let mut trailing_active = false
+  let mut i = 0
+  while i < argv.length() {
+    let tok = argv[i]
+    if after_sep {
+      remaining.push(tok)
+      positionals.push(tok)
+      i += 1
+      continue
+    }
+    if trailing_active {
+      positionals.push(tok)
+      i += 1
+      continue
+    }
+    if tok == "--" {
+      after_sep = true
+      i += 1
+      continue
+    }
+    if (tok == "-h" && has_builtin_help_short(help_spec, active_opts)) ||
+      (tok == "--help" && has_builtin_help_long(help_spec, active_opts)) {
+      return Help(help_spec)
+    }
+    if (tok == "-V" && has_builtin_version_short(help_spec, active_opts)) ||
+      (tok == "--version" && has_builtin_version_long(help_spec, active_opts)) {
+      return Version(version_string_for(spec))
+    }
+    if tok.has_prefix("--") {
+      let #(name~, inline_val~) = split_long_opt_token(tok)
+      if inline_val is Some(_) &&
+        ((name == "--help" && has_builtin_help_long(help_spec, active_opts)) ||
+          (name == "--version" &&
+            has_builtin_version_long(help_spec, active_opts))) {
+        raise ParseError(
+          message="flag '\{name}' does not accept a value",
+          tip="remove '=...' and pass '\{name}' by itself",
+          usage=format_usage_plain(help_spec),
+          help_cmd=help_cmd_for(help_spec),
+        )
+      }
+      match find_opt_long_match(active_opts, name) {
+        Some(MatchedOpt(opt)) =>
+          if opt.takes_value() {
+            let v = match inline_val {
+              Some(iv) => iv
+              None =>
+                match opt.default_missing_value {
+                  Some(dmv) =>
+                    if should_use_default_missing_value(
+                      opt,
+                      i + 1,
+                      argv,
+                      positionals.is_empty(),
+                    ) {
+                      dmv
+                    } else {
+                      i += 1
+                      argv[i]
+                    }
+                  None => {
+                    guard i + 1 < argv.length() &&
+                      is_acceptable_next_opt_value(
+                        argv[i + 1],
+                        opt,
+                        help_spec,
+                      ) else {
+                      raise missing_opt_value_error(opt, help_spec)
+                    }
+                    i += 1
+                    argv[i]
+                  }
+                }
+            }
+            if record_opt_value(opt, v, .Cli) is Some(err) {
+              raise err
+            }
+          } else {
+            guard inline_val is None else {
+              raise ParseError(
+                message="flag '\{opt.long}' does not accept a value",
+                tip="remove '=...' and pass '\{opt.long}' by itself",
+                usage=format_usage_plain(help_spec),
+                help_cmd=help_cmd_for(help_spec),
+              )
+            }
+            set_flag_positive(opt)
+          }
+        Some(NegatedFlag(opt)) => {
+          guard inline_val is None else {
+            raise ParseError(
+              message="flag '\{name}' does not accept a value",
+              tip="remove '=...' and pass '\{name}' by itself",
+              usage=format_usage_plain(help_spec),
+              help_cmd=help_cmd_for(help_spec),
+            )
+          }
+          flags[opt.long] = 0
+          cli_opt_seen[opt.long] = true
+          opt_sources[opt.long] = Cli
+        }
+        None =>
+          if current_arg_allows_hyphen(spec, positionals.length()) {
+            positionals.push(tok)
+            if spec.trailing_var_arg {
+              trailing_active = true
+            }
+          } else {
+            raise unknown_long_opt_error(name)
+          }
+      }
+      i += 1
+      continue
+    }
+    if tok.has_prefix("-") &&
+      tok.length() > 1 &&
+      !(spec.allow_negative_numbers && is_negative_number_token(tok)) {
+      let mut short_view = tok.clamped_view(start=1)
+      let pending_flags : Array[Opt] = []
+      let pending_values : Array[PendingOptVal] = []
+      let mut next_i = i
+      let mut treat_as_positional = false
+      let builtin_h = has_builtin_help_short(help_spec, active_opts)
+      let builtin_v = has_builtin_version_short(help_spec, active_opts)
+      if builtin_h && tok == "-help" {
+        raise unknown_short_opt_error(tok, 'e')
+      }
+      while short_view is [ch, ..after] {
+        let sc = "-\{ch}"
+        if builtin_h && sc == "-h" {
+          if after.has_prefix("=") {
+            raise ParseError(
+              message="flag '--help' does not accept a value",
+              tip="remove '=...' and pass '-h' by itself",
+              usage=format_usage_plain(help_spec),
+              help_cmd=help_cmd_for(help_spec),
+            )
+          }
+          return Help(help_spec)
+        }
+        if builtin_v && sc == "-V" {
+          if after.has_prefix("=") {
+            raise ParseError(
+              message="flag '--version' does not accept a value",
+              tip="remove '=...' and pass '-V' by itself",
+              usage=format_usage_plain(help_spec),
+              help_cmd=help_cmd_for(help_spec),
+            )
+          }
+          if builtin_h && after.contains("h") {
+            if after.contains("h=") {
+              raise ParseError(
+                message="flag '--help' does not accept a value",
+                tip="remove '=...' and pass '-h' by itself",
+                usage=format_usage_plain(help_spec),
+                help_cmd=help_cmd_for(help_spec),
+              )
+            }
+            return Help(help_spec)
+          }
+          return Version(version_string_for(spec))
+        }
+        match find_opt_short(active_opts, sc) {
+          Some(opt) =>
+            if opt.takes_value() {
+              let v = if !after.is_empty() {
+                if after.has_prefix("=") {
+                  after.to_owned().clamped_view(start=1).to_owned()
+                } else {
+                  after.to_owned()
+                }
+              } else {
+                match opt.default_missing_value {
+                  Some(dmv) =>
+                    if should_use_default_missing_value(
+                      opt,
+                      next_i + 1,
+                      argv,
+                      positionals.is_empty(),
+                    ) {
+                      dmv
+                    } else {
+                      next_i += 1
+                      argv[next_i]
+                    }
+                  None => {
+                    guard next_i + 1 < argv.length() &&
+                      is_acceptable_next_opt_value(
+                        argv[next_i + 1],
+                        opt,
+                        help_spec,
+                      ) else {
+                      raise missing_opt_value_error(opt, help_spec)
+                    }
+                    next_i += 1
+                    argv[next_i]
+                  }
+                }
+              }
+              pending_values.push(#(opt~, val = v))
+              break
+            } else {
+              if after.has_prefix("=") {
+                raise ParseError(
+                  message="flag '\{opt.long}' does not accept a value",
+                  tip="remove '=...' and pass '\{sc}' by itself",
+                  usage=format_usage_plain(help_spec),
+                  help_cmd=help_cmd_for(help_spec),
+                )
+              }
+              pending_flags.push(opt)
+            }
+          None =>
+            if current_arg_allows_hyphen(spec, positionals.length()) {
+              treat_as_positional = true
+              break
+            } else {
+              raise unknown_short_opt_error(tok, ch)
+            }
+        }
+        short_view = after
+      }
+      if treat_as_positional {
+        positionals.push(tok)
+        if spec.trailing_var_arg {
+          trailing_active = true
+        }
+        i += 1
+        continue
+      }
+      for fl in pending_flags {
+        set_flag_positive(fl)
+      }
+      for pv in pending_values {
+        if record_opt_value(pv.opt, pv.val, .Cli) is Some(err) {
+          raise err
+        }
+      }
+      i = next_i + 1
+      continue
+    }
+
+    if positionals.is_empty() && !spec.subcommands.is_empty() {
+      if tok == "help" && is_builtin_help_subcmd(spec) {
+        let rest : Array[String] = []
+        for k in (i + 1)..<argv.length() {
+          rest.push(argv[k])
+        }
+        while !rest.is_empty() &&
+          (rest[rest.length() - 1] == "-h" ||
+            rest[rest.length() - 1] == "--help") {
+          ignore(rest.pop())
+        }
+        if rest.is_empty() ||
+          rest[0] == "-h" ||
+          rest[0] == "--help" ||
+          (rest.length() == 1 && rest[0] == "help") {
+          return Help(help_spec)
+        }
+        return Help(help_spec.resolve(rest))
+      }
+      match find_subcmd(spec, tok) {
+        Some(sc) => {
+          subcommand = Some(sc.name)
+          let rest : Array[String] = []
+          for k in (i + 1)..<argv.length() {
+            rest.push(argv[k])
+          }
+          let pass_flags : Map[String, Int32] = Map([])
+          let pass_values : Map[String, Array[String]] = Map([])
+          let pass_sources : Map[String, ValueSource] = Map([])
+          for g in globals_for_child {
+            if g.takes_value() {
+              if cli_opt_seen.contains(g.long) {
+                let merged_vals : Array[String] = []
+                if g.multiple && parent_values.get(g.long) is Some(pvs) {
+                  for pv in pvs {
+                    merged_vals.push(pv)
+                  }
+                }
+                if values.get(g.long) is Some(cvs) {
+                  for cv in cvs {
+                    merged_vals.push(cv)
+                  }
+                }
+                pass_values[g.long] = merged_vals
+                pass_sources[g.long] = Cli
+              } else if parent_values.get(g.long) is Some(pvs) {
+                pass_values[g.long] = pvs.copy()
+                if parent_sources.get(g.long) is Some(ps) {
+                  pass_sources[g.long] = ps
+                }
+              }
+            } else if cli_opt_seen.contains(g.long) {
+              let count = if g.negatable {
+                flags.get(g.long).unwrap_or(0)
+              } else {
+                parent_flags.get(g.long).unwrap_or(0) +
+                  flags.get(g.long).unwrap_or(0)
+              }
+              pass_flags[g.long] = count
+              pass_sources[g.long] = Cli
+            } else if parent_flags.get(g.long) is Some(pc) {
+              pass_flags[g.long] = pc
+              if parent_sources.get(g.long) is Some(ps) {
+                pass_sources[g.long] = ps
+              }
+            }
+          }
+          let child_globals = if spec.subcommand_negates_reqs {
+            globals_for_child.map(g => { ..g, required: false, })
+          } else {
+            globals_for_child
+          }
+          match parse_with_globals(
+            sc,
+            rest,
+            child_globals,
+            pass_flags,
+            pass_values,
+            pass_sources,
+            env,
+          ) {
+            Matched(m) => {
+              for g in globals_for_child {
+                if m.opt_sources.get(g.long) is Some(Cli) {
+                  if g.takes_value() {
+                    if m.values.get(g.long) is Some(cvs) {
+                      values[g.long] = cvs.copy()
+                      opt_sources[g.long] = Cli
+                    }
+                  } else if m.flags.get(g.long) is Some(cc) {
+                    flags[g.long] = cc
+                    opt_sources[g.long] = Cli
+                  }
+                }
+              }
+              child = Some(m)
+              break
+            }
+            other => return other
+          }
+        }
+        None =>
+          if spec.subcommand_required || spec.args.is_empty() {
+            raise unrecognized_subcommand_error(help_spec, tok)
+          }
+      }
+    }
+
+    positionals.push(tok)
+    if spec.trailing_var_arg {
+      trailing_active = true
+    }
+    i += 1
+  }
+
+  if subcommand is None {
+    for opt in inherited {
+      if opt.takes_value() {
+        if parent_values.get(opt.long) is Some(pvs) {
+          if !cli_opt_seen.contains(opt.long) {
+            values[opt.long] = pvs.copy()
+            if parent_sources.get(opt.long) is Some(ps) {
+              opt_sources[opt.long] = ps
+            }
+          } else if opt.multiple {
+            let combined = pvs.copy()
+            if values.get(opt.long) is Some(cvs) {
+              for cv in cvs {
+                combined.push(cv)
+              }
+            }
+            values[opt.long] = combined
+          }
+        }
+      } else if parent_flags.get(opt.long) is Some(pc) {
+        if !cli_opt_seen.contains(opt.long) {
+          flags[opt.long] = pc
+          if parent_sources.get(opt.long) is Some(ps) {
+            opt_sources[opt.long] = ps
+          }
+        } else if !opt.negatable {
+          flags[opt.long] = pc + flags.get(opt.long).unwrap_or(0)
+        }
+      }
+    }
+  }
+
+  let skip_reqs = subcommand is Some(_) && spec.subcommand_negates_reqs
+  let missing_required_opts : Array[Opt] = []
+  for opt in active_opts {
+    if opt.takes_value() {
+      if !values.contains(opt.long) && !cli_opt_seen.contains(opt.long) {
+        if !opt.env_var.is_empty() &&
+          env(opt.env_var) is Some(ev) &&
+          !ev.is_empty() {
+          if record_opt_value(opt, ev, .Env) is Some(err) {
+            raise err
+          }
+        } else if !opt.default_val.is_empty() {
+          for p in split_opt_values(opt.default_val, opt.value_delimiter) {
+            push_val(values, opt.long, p)
+          }
+          opt_sources[opt.long] = Default
+        } else if opt.required && !skip_reqs {
+          missing_required_opts.push(opt)
+        }
+      }
+    } else if !flags.contains(opt.long) && !opt.env_var.is_empty() {
+      match env(opt.env_var) {
+        Some(ev) => {
+          let low = ev.trim().to_lower()
+          let is_false = low.is_empty() ||
+            low == "0" ||
+            low == "false" ||
+            low == "no" ||
+            low == "off"
+          if !is_false {
+            flags[opt.long] = 1
+            opt_sources[opt.long] = Env
+          } else if opt.negatable {
+            flags[opt.long] = 0
+            opt_sources[opt.long] = Env
+          }
+        }
+        None => ()
+      }
+    }
+  }
+
+  if spec.subcommand_required &&
+    !spec.subcommands.is_empty() &&
+    subcommand is None {
+    let visible = visible_subcommand_names(spec)
+    let tip = if !visible.is_empty() {
+      "available subcommands: \{visible.join(", ")}"
+    } else {
+      ""
+    }
+    raise ParseError(
+      message="'\{spec.path}' requires a subcommand but one was not provided",
+      tip~,
+      usage=format_usage_plain(help_spec),
+      help_cmd=help_cmd_for(help_spec),
+    )
+  }
+
+  let named_args : Map[String, Array[String]] = Map([])
+  let arg_sources : Map[String, ValueSource] = Map([])
+  let missing_required_args : Array[Arg] = []
+  if subcommand is None {
+    let mut pi = 0
+    for idx in 0..<spec.args.length() {
+      let a = spec.args[idx]
+      let label = "<\{a.name}>"
+      if a.multiple {
+        let mut trailing_req = 0
+        for j in (idx + 1)..<spec.args.length() {
+          if spec.args[j].required {
+            trailing_req += 1
+          }
+        }
+        let rem = positionals.length() - pi
+        let take = if rem > trailing_req {
+          rem - trailing_req
+        } else if a.required && rem > 0 { 1 } else { 0 }
+        let start_pi = pi
+        let end_pi = pi + take
+        while pi < end_pi {
+          let v = positionals[pi]
+          for p in split_opt_values(v, a.value_delimiter) {
+            if validate_possible_values(
+              label,
+              p,
+              a.possible_values,
+              help_spec,
+            ) is Some(err) {
+              raise err
+            }
+            if validate_value_parser(
+              label,
+              p,
+              a.value_parser,
+              help_spec,
+            ) is Some(err) {
+              raise err
+            }
+            push_val(named_args, a.name, p)
+          }
+          pi += 1
+        }
+        if pi > start_pi {
+          arg_sources[a.name] = Cli
+        } else if !a.env_var.is_empty() &&
+          env(a.env_var) is Some(ev) &&
+          !ev.is_empty() {
+          for p in split_opt_values(ev, a.value_delimiter) {
+            if validate_possible_values(
+              label,
+              p,
+              a.possible_values,
+              help_spec,
+            ) is Some(err) {
+              raise err
+            }
+            if validate_value_parser(
+              label,
+              p,
+              a.value_parser,
+              help_spec,
+            ) is Some(err) {
+              raise err
+            }
+            push_val(named_args, a.name, p)
+          }
+          arg_sources[a.name] = Env
+        } else if !a.default_val.is_empty() {
+          for p in split_opt_values(a.default_val, a.value_delimiter) {
+            push_val(named_args, a.name, p)
+          }
+          arg_sources[a.name] = Default
+        } else if a.required {
+          missing_required_args.push(a)
+        }
+      } else if pi < positionals.length() {
+        let v = positionals[pi]
+        for p in split_opt_values(v, a.value_delimiter) {
+          if validate_possible_values(
+            label,
+            p,
+            a.possible_values,
+            help_spec,
+          ) is Some(err) {
+            raise err
+          }
+          if validate_value_parser(label, p, a.value_parser, help_spec) is Some(
+            err
+          ) {
+            raise err
+          }
+          push_val(named_args, a.name, p)
+        }
+        arg_sources[a.name] = Cli
+        pi += 1
+      } else if !a.env_var.is_empty() &&
+        env(a.env_var) is Some(ev) &&
+        !ev.is_empty() {
+        for p in split_opt_values(ev, a.value_delimiter) {
+          if validate_possible_values(
+            label,
+            p,
+            a.possible_values,
+            help_spec,
+          ) is Some(err) {
+            raise err
+          }
+          if validate_value_parser(label, p, a.value_parser, help_spec) is Some(
+            err
+          ) {
+            raise err
+          }
+          push_val(named_args, a.name, p)
+        }
+        arg_sources[a.name] = Env
+      } else if !a.default_val.is_empty() {
+        for p in split_opt_values(a.default_val, a.value_delimiter) {
+          push_val(named_args, a.name, p)
+        }
+        arg_sources[a.name] = Default
+      } else if a.required {
+        missing_required_args.push(a)
+      }
+    }
+    if pi < positionals.length() {
+      let extra = positionals[pi]
+      let as_flag = "--\{extra}"
+      let long_cands = all_long_opt_candidates()
+      let tip = if long_cands.contains(as_flag) {
+        "a similar flag exists: '\{as_flag}' (did you forget '--'?)"
+      } else if suggest_many(as_flag, long_cands, max_results=1) is [
+        flag_match,
+        ..
+      ] {
+        "a similar flag exists: '\{flag_match}' (did you forget '--'?)"
+      } else if spec.args.is_empty() {
+        "'\{spec.path}' does not accept positional arguments"
+      } else {
+        "'\{spec.path}' accepts at most \{spec.args.length()} positional argument(s)"
+      }
+      raise ParseError(
+        message="unexpected argument '\{extra}' found",
+        tip~,
+        usage=format_usage_plain(help_spec),
+        help_cmd=help_cmd_for(help_spec),
+      )
+    }
+  } else if !skip_reqs {
+    for a in spec.args {
+      let label = "<\{a.name}>"
+      if !a.env_var.is_empty() && env(a.env_var) is Some(ev) && !ev.is_empty() {
+        for p in split_opt_values(ev, a.value_delimiter) {
+          if validate_possible_values(
+            label,
+            p,
+            a.possible_values,
+            help_spec,
+          ) is Some(err) {
+            raise err
+          }
+          if validate_value_parser(label, p, a.value_parser, help_spec) is Some(
+            err
+          ) {
+            raise err
+          }
+          push_val(named_args, a.name, p)
+        }
+        arg_sources[a.name] = Env
+      } else if !a.default_val.is_empty() {
+        for p in split_opt_values(a.default_val, a.value_delimiter) {
+          push_val(named_args, a.name, p)
+        }
+        arg_sources[a.name] = Default
+      } else if a.required {
+        missing_required_args.push(a)
+      }
+    }
+  }
+
+  given active_state : ActiveState = #(
+    flags~,
+    opt_sources~,
+    arg_sources~,
+    child~,
+  )
+  if validate_constraints() is Some(err) {
+    raise err
+  }
+
+  if !skip_reqs {
+    if !missing_required_opts.is_empty() {
+      let opt = missing_required_opts[0]
+      let tip = if !opt.possible_values.is_empty() {
+        "[possible values: \{opt.possible_values.join(", ")}]"
+      } else if !opt.help.is_empty() {
+        "\{opt.long} \{opt.value_name}: \{opt.help}"
+      } else {
+        ""
+      }
+      raise ParseError(
+        message="the required argument '\{opt.long} \{opt.value_name}' was not provided",
+        tip~,
+        usage=format_usage_plain(help_spec),
+        help_cmd=help_cmd_for(help_spec),
+      )
+    }
+    if !missing_required_args.is_empty() {
+      if missing_required_args.length() == 1 {
+        let a = missing_required_args[0]
+        let tip = if !a.possible_values.is_empty() {
+          if !a.help.is_empty() {
+            "\{a.help} [possible values: \{a.possible_values.join(", ")}]"
+          } else {
+            "[possible values: \{a.possible_values.join(", ")}]"
+          }
+        } else {
+          a.help
+        }
+        raise ParseError(
+          message="the required argument '<\{a.name}>' was not provided",
+          tip~,
+          usage=format_usage_plain(help_spec),
+          help_cmd=help_cmd_for(help_spec),
+        )
+      }
+      let lines = missing_required_args.map(a => "  <\{a.name}>").join("\n")
+      raise ParseError(
+        message="the following required arguments were not provided:\n\{lines}",
+        tip="",
+        usage=format_usage_plain(help_spec),
+        help_cmd=help_cmd_for(help_spec),
+      )
+    }
+    if validate_required_groups() is Some(err) {
+      raise err
+    }
+  }
+
+  Matched(
+    {
+      command_path: spec.path,
+      usage: format_usage_plain(help_spec),
+      help_cmd: help_cmd_for(help_spec),
+      subcommand,
+      flags,
+      values,
+      opt_sources,
+      named_args,
+      arg_sources,
+      positionals,
+      remaining,
+      child,
+    },
+  )
+}
+
+///|
+/// Parses `argv` against `self`, propagating `global=true` options bidirectionally
+/// between parent commands and nested subcommands.
+pub fn Command::parse(
+  self : Command,
+  argv : Array[String],
+  env~ : (String) -> String? = _ => None,
+) -> ParseOutcome raise ParseError {
+  parse_with_globals(self, argv, [], Map([]), Map([]), Map([]), env)
+}

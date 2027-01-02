@@ -1,0 +1,246 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/cli"
+
+import {
+  "graft-contrib/cli/ansi",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn damerau_levenshtein(String, String) -> Int32
+
+pub fn extract_color_arg(Array[String], cmd_path? : String) -> (@ansi.ColorMode, Array[String]) raise ParseError
+
+pub fn parse_double(String) -> Double?
+
+pub fn parse_i32(String) -> Int32?
+
+pub fn parse_i64(String) -> Int64?
+
+pub fn render_error(String, Theme, tip? : String, usage? : String, help_cmd? : String) -> String
+
+pub fn render_usage_line(String, String, Theme) -> String
+
+pub fn suggest(String, Array[String], max_distance? : Int32) -> String?
+
+pub fn suggest_many(String, Array[String], max_results? : Int32, max_distance? : Int32) -> Array[String]
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror ParseError {
+  ParseError(message~ : String, tip~ : String, usage~ : String, help_cmd~ : String)
+}
+pub fn ParseError::help_cmd(Self) -> String
+pub fn ParseError::message(Self) -> String
+pub fn ParseError::new(String, tip? : String, usage? : String, help_cmd? : String) -> Self
+pub fn ParseError::render(Self, theme? : Theme) -> String
+pub fn ParseError::tip(Self) -> String
+pub fn ParseError::to_string(Self) -> String
+pub fn ParseError::usage(Self) -> String
+pub impl Show for ParseError
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub struct Arg {
+  name : String
+  help : String
+  required : Bool
+  multiple : Bool
+  possible_values : Array[String]
+  default_val : String
+  value_hint : ValueHint
+  env_var : String
+  value_delimiter : String
+  hidden : Bool
+  conflicts_with : Array[String]
+  requires : Array[String]
+  allow_hyphen_values : Bool
+  value_parser : ValueParser
+  help_heading : String
+}
+pub fn Arg::new(String, String, required? : Bool, multiple? : Bool, possible_values? : Array[String], default_val? : String, value_hint? : ValueHint, env_var? : String, value_delimiter? : String, hidden? : Bool, conflicts_with? : Array[String], requires? : Array[String], allow_hyphen_values? : Bool, value_parser? : ValueParser, help_heading? : String) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct ArgGroup {
+  name : String
+  args : Array[String]
+  required : Bool
+  multiple : Bool
+}
+pub fn ArgGroup::new(String, args? : Array[String], required? : Bool, multiple? : Bool) -> Self
+
+#derive(Eq, @debug.Debug)
+pub struct Command {
+  name : String
+  path : String
+  about : String
+  version : String
+  usage_args : String
+  aliases : Array[String]
+  args : Array[Arg]
+  options : Array[Opt]
+  groups : Array[ArgGroup]
+  subcommands : Array[Command]
+  examples : Array[(String, String)]
+  after_help : String
+  include_version : Bool
+  hidden : Bool
+  allow_negative_numbers : Bool
+  trailing_var_arg : Bool
+  subcommand_required : Bool
+  arg_required_else_help : Bool
+  disable_help_flag : Bool
+  disable_help_subcommand : Bool
+  subcommand_negates_reqs : Bool
+}
+pub fn Command::after_help(Self, String) -> Self
+pub fn Command::arg(Self, Arg) -> Self
+pub fn Command::completions(Self, Shell) -> String
+pub fn Command::example(Self, String, note? : String) -> Self
+pub fn Command::group(Self, ArgGroup) -> Self
+pub fn Command::man_page(Self, section? : Int32, date? : String, source? : String) -> String
+pub fn Command::man_pages(Self, section? : Int32, date? : String, source? : String) -> Array[(String, String)]
+pub fn Command::markdown(Self, heading_level? : Int32) -> String
+pub fn Command::new(String, String, path? : String, version? : String, usage_args? : String, aliases? : Array[String], args? : Array[Arg], options? : Array[Opt], groups? : Array[ArgGroup], subcommands? : Array[Self], examples? : Array[(String, String)], after_help? : String, include_version? : Bool, hidden? : Bool, allow_negative_numbers? : Bool, trailing_var_arg? : Bool, subcommand_required? : Bool, arg_required_else_help? : Bool, disable_help_flag? : Bool, disable_help_subcommand? : Bool, subcommand_negates_reqs? : Bool) -> Self
+pub fn Command::opt(Self, Opt) -> Self
+pub fn Command::parse(Self, Array[String], env? : (String) -> String?) -> ParseOutcome raise ParseError
+pub fn Command::render_help(Self, theme? : Theme, term_width? : Int32, max_term_width? : Int32, long_help? : Bool, next_line_help? : Bool) -> String
+pub fn Command::resolve(Self, Array[String]) -> Self raise ParseError
+pub fn Command::subcommand(Self, Self) -> Self
+pub fn Command::usage(Self) -> String
+
+#derive(Eq, @debug.Debug)
+type Matches
+pub fn Matches::arg(Self, String) -> String?
+pub fn Matches::arg_double(Self, String) -> Double? raise ParseError
+pub fn Matches::arg_i32(Self, String) -> Int32? raise ParseError
+pub fn Matches::arg_i64(Self, String) -> Int64? raise ParseError
+pub fn Matches::arg_source(Self, String) -> ValueSource?
+pub fn Matches::args(Self, String) -> Array[String]
+pub fn Matches::child(Self) -> Self?
+pub fn Matches::command_path(Self) -> String
+pub fn Matches::flag_count(Self, String) -> Int32
+pub fn Matches::get_bool(Self, String) -> Bool?
+pub fn Matches::get_double(Self, String) -> Double? raise ParseError
+pub fn Matches::get_i32(Self, String) -> Int32? raise ParseError
+pub fn Matches::get_i64(Self, String) -> Int64? raise ParseError
+pub fn Matches::get_many(Self, String) -> Array[String]
+pub fn Matches::get_one(Self, String) -> String?
+pub fn Matches::has_flag(Self, String) -> Bool
+pub fn Matches::help_cmd(Self) -> String
+pub fn Matches::positionals(Self) -> Array[String]
+pub fn Matches::remaining(Self) -> Array[String]
+pub fn Matches::subcommand(Self) -> String?
+pub fn Matches::usage(Self) -> String
+pub fn Matches::value_source(Self, String) -> ValueSource?
+
+#derive(Eq, @debug.Debug)
+pub struct Opt {
+  short : String
+  long : String
+  aliases : Array[String]
+  value_name : String
+  help : String
+  default_val : String
+  possible_values : Array[String]
+  env_var : String
+  required : Bool
+  multiple : Bool
+  overrides_self : Bool
+  value_delimiter : String
+  global : Bool
+  hidden : Bool
+  negatable : Bool
+  conflicts_with : Array[String]
+  requires : Array[String]
+  value_hint : ValueHint
+  allow_hyphen_values : Bool
+  default_missing_value : String?
+  value_parser : ValueParser
+  help_heading : String
+}
+pub fn Opt::flag(String, String, short? : String, aliases? : Array[String], env_var? : String, global? : Bool, hidden? : Bool, negatable? : Bool, conflicts_with? : Array[String], requires? : Array[String], help_heading? : String) -> Self
+pub fn Opt::negated_long(Self) -> String?
+pub fn Opt::takes_value(Self) -> Bool
+pub fn Opt::value(String, String, String, short? : String, aliases? : Array[String], default_val? : String, possible_values? : Array[String], env_var? : String, required? : Bool, multiple? : Bool, overrides_self? : Bool, value_delimiter? : String, global? : Bool, hidden? : Bool, conflicts_with? : Array[String], requires? : Array[String], value_hint? : ValueHint, allow_hyphen_values? : Bool, default_missing_value? : String, value_parser? : ValueParser, help_heading? : String) -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ParseOutcome {
+  Matched(Matches)
+  Help(Command)
+  Version(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ParseResult[T] {
+  Parsed(T)
+  Help(Command)
+  Version(String)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Shell {
+  Bash
+  Zsh
+  Fish
+  Nushell
+}
+pub fn Shell::parse(String) -> Self?
+
+#derive(Eq, @debug.Debug)
+type Theme
+pub fn Theme::bold(Self, String) -> String
+pub fn Theme::default(enabled? : Bool) -> Self
+pub fn Theme::dim(Self, String) -> String
+pub fn Theme::error(Self, String) -> String
+pub fn Theme::from_level(@ansi.ColorLevel) -> Self
+pub fn Theme::header(Self, String) -> String
+pub fn Theme::invalid(Self, String) -> String
+pub fn Theme::literal(Self, String) -> String
+pub fn Theme::ok(Self, String) -> String
+pub fn Theme::placeholder(Self, String) -> String
+pub fn Theme::plain() -> Self
+pub fn Theme::warn(Self, String) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ValueHint {
+  Any
+  FilePath
+  DirPath
+  Executable
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ValueParser {
+  Str
+  Bool
+  Int32
+  Int64
+  Double
+  NonEmpty
+  RangeI32(Int32, Int32)
+  RangeI64(Int64, Int64)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ValueSource {
+  Cli
+  Env
+  Default
+}
+
+// Type aliases
+
+// Traits
+pub(open) trait ArgValue {
+  fn parse_cli(String) -> Self?
+  fn cli_value_parser(Self?) -> ValueParser
+  fn cli_type_name(Self?) -> String
+}
+pub impl ArgValue for Bool
+pub impl ArgValue for Int32
+pub impl ArgValue for Int64
+pub impl ArgValue for Double
+pub impl ArgValue for String
+pub impl[U : ArgValue] ArgValue for U?
+pub impl[U : ArgValue] ArgValue for Array[U]

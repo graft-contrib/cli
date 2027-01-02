@@ -1,0 +1,158 @@
+///|
+fn md_escape_cell(s : String) -> String {
+  s.replace_all(old="\r\n", new=" ").replace_all(old="\r", new=" ").replace_all(
+    old="\n",
+    new=" ",
+  ).replace_all(old="\\", new="\\\\").replace_all(
+    old="|",
+    new="\\|",
+  ).replace_all(old="<", new="&lt;").replace_all(old=">", new="&gt;")
+}
+
+///|
+fn md_escape_code_cell(s : String) -> String {
+  s.replace_all(old="\r\n", new=" ").replace_all(old="\r", new=" ").replace_all(
+    old="\n",
+    new=" ",
+  ).replace_all(old="|", new="\\|")
+}
+
+///|
+fn md_hashes(level : Int32) -> String {
+  let n = if level < 1 { 1 } else if level > 6 { 6 } else { level }
+  let sb = StringBuilder()
+  for _ in 0..<n {
+    sb.write_char('#')
+  }
+  sb.to_string()
+}
+
+///|
+fn write_markdown_command(
+  spec : Command,
+  inherited : Array[Opt],
+  heading_level : Int32,
+) using (sb : StringBuilder) -> Unit {
+  let merged = merge_global_opts(spec.options, inherited)
+  let with_globals = { ..spec, options: merged, }
+  let child_globals = collect_global_opts(merged)
+  let h = md_hashes(heading_level)
+  let h_sub = md_hashes(heading_level + 1)
+  sb.write_string("\{h} `\{with_globals.path}`\n\n")
+  if !with_globals.about.is_empty() {
+    sb.write_string("\{with_globals.about}\n\n")
+  }
+  sb.write_string("\{h_sub} Usage\n\n```text\n")
+  sb.write_string(format_usage_plain(with_globals))
+  sb.write_string("\n```\n\n")
+
+  if !spec.subcommands.is_empty() {
+    let visible = spec.subcommands.filter(sc => !sc.hidden)
+    if !visible.is_empty() {
+      sb.write_string("\{h_sub} Commands\n\n")
+      sb.write_string("| Command | Aliases | Description |\n|---|---|---|\n")
+      for sc in visible {
+        let aliases = if sc.aliases.is_empty() {
+          "—"
+        } else {
+          sc.aliases.join(", ")
+        }
+        sb.write_string(
+          "| `\{md_escape_code_cell(sc.name)}` | \{md_escape_cell(aliases)} | \{md_escape_cell(sc.about)} |\n",
+        )
+      }
+      sb.write_char('\n')
+    }
+  }
+
+  let visible_args = spec.args.filter(a => !a.hidden)
+  if !visible_args.is_empty() {
+    sb.write_string("\{h_sub} Arguments\n\n")
+    sb.write_string("| Argument | Description | Details |\n|---|---|---|\n")
+    for a in visible_args {
+      let tok = format_arg_token(a)
+      let details = format_man_meta(
+        #(
+          default_val = a.default_val,
+          possible_values = a.possible_values,
+          env_var = a.env_var,
+          aliases = [],
+        ),
+      )
+      sb.write_string(
+        "| `\{md_escape_code_cell(tok)}` | \{md_escape_cell(a.help)} | \{md_escape_cell(if details.is_empty() { "—" } else { details })} |\n",
+      )
+    }
+    sb.write_char('\n')
+  }
+
+  let all_opts = all_opts_with_builtins(with_globals)
+  if !all_opts.is_empty() {
+    sb.write_string("\{h_sub} Options\n\n")
+    sb.write_string("| Option | Description | Details |\n|---|---|---|\n")
+    for o in all_opts {
+      let shown_long = md_escape_code_cell(opt_display_long(o))
+      let mut name = if !o.short.is_empty() {
+        "`\{md_escape_code_cell(o.short)}`, `\{shown_long}`"
+      } else {
+        "`\{shown_long}`"
+      }
+      if !o.value_name.is_empty() {
+        name = "\{name} `\{md_escape_code_cell(o.value_name)}`"
+      }
+      let details = format_man_meta(
+        #(
+          default_val = o.default_val,
+          possible_values = o.possible_values,
+          env_var = o.env_var,
+          aliases = o.aliases,
+        ),
+      )
+      sb.write_string(
+        "| \{name} | \{md_escape_cell(o.help)} | \{md_escape_cell(if details.is_empty() { "—" } else { details })} |\n",
+      )
+    }
+    sb.write_char('\n')
+  }
+
+  if !with_globals.examples.is_empty() {
+    sb.write_string("\{h_sub} Examples\n\n```bash\n")
+    for ex in with_globals.examples {
+      let (cmd, note) = ex
+      if !note.is_empty() {
+        for line in note.split("\n") {
+          sb.write_string("# \{line.to_owned()}\n")
+        }
+      }
+      sb.write_string("\{cmd}\n")
+    }
+    sb.write_string("```\n\n")
+  }
+
+  if !with_globals.after_help.is_empty() {
+    sb.write_string("\{with_globals.after_help}\n\n")
+  }
+
+  for sc in with_globals.subcommands {
+    if !sc.hidden {
+      write_markdown_command(
+        normalize_sub_path(with_globals.path, sc),
+        child_globals,
+        heading_level + 1,
+      )
+    }
+  }
+}
+
+///|
+/// Generates Markdown reference documentation for `self` and nested subcommands.
+pub fn Command::markdown(self : Command, heading_level~ : Int32 = 1) -> String {
+  given sb : StringBuilder = StringBuilder()
+  write_markdown_command(self, [], heading_level)
+  let out = sb.to_string()
+  if out.has_suffix("\n\n") {
+    out.clamped_view(start=0, end=out.length() - 1).to_owned()
+  } else {
+    out
+  }
+}

@@ -1,0 +1,7 @@
+// Public API exposes Graft match types, NamedTuple/FromStruct generics, and using/given capabilities.
+mbt_compat = "off"
+
+uses {
+  "graft-contrib/cli",
+  "graft-lang/std/tuple",
+}

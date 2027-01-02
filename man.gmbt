@@ -1,0 +1,335 @@
+///|
+priv type ManEnvEntry = #(env_var : String, target : String, help : String)
+
+///|
+priv type ManMeta = #(
+  default_val : String,
+  possible_values : Array[String],
+  env_var : String,
+  aliases : Array[String],
+)
+
+///|
+fn roff_escape(s : String) -> String {
+  let sb = StringBuilder()
+  let mut line_start = true
+  for ch in s {
+    if line_start && (ch == '.' || ch == '\'' || ch == ' ') {
+      sb.write_string("\\&")
+    }
+    if ch == '\\' {
+      sb.write_string("\\e")
+    } else if ch == '-' { sb.write_string("\\-") } else { sb.write_char(ch) }
+    line_start = ch == '\n'
+  }
+  sb.to_string()
+}
+
+///|
+fn man_page_id(spec : Command) -> String {
+  spec.path.replace_all(old=" ", new="-")
+}
+
+///|
+fn man_escape_quoted(s : String) -> String {
+  s.replace_all(old="\r\n", new=" ").replace_all(old="\r", new=" ").replace_all(
+    old="\n",
+    new=" ",
+  ).replace_all(old="\\", new="\\e").replace_all(old="\"", new="\"\"")
+}
+
+///|
+fn man_section_title(section : Int32) -> String {
+  match section {
+    1 => "User Commands"
+    2 => "System Calls"
+    3 => "Library Functions"
+    4 => "Special Files"
+    5 => "File Formats"
+    6 => "Games"
+    7 => "Miscellaneous"
+    8 => "System Administration"
+    9 => "Kernel Routines"
+    _ => "Manual"
+  }
+}
+
+///|
+fn man_single_line(s : String) -> String {
+  let parts : Array[String] = []
+  for line in s.split("\n") {
+    let t = line.trim().to_owned()
+    if !t.is_empty() {
+      parts.push(t)
+    }
+  }
+  parts.join(" ")
+}
+
+///|
+fn format_man_meta(meta : ManMeta) -> String {
+  let #(default_val~, possible_values~, env_var~, aliases~) = meta
+  let parts : Array[String] = []
+  if !aliases.is_empty() {
+    parts.push("[aliases: \{aliases.join(", ")}]")
+  }
+  if !env_var.is_empty() {
+    parts.push("[env: \{env_var}]")
+  }
+  if !default_val.is_empty() {
+    parts.push("[default: \{default_val}]")
+  }
+  if !possible_values.is_empty() {
+    parts.push("[possible values: \{possible_values.join(", ")}]")
+  }
+  parts.join(" ")
+}
+
+///|
+fn write_roff_bold(text : String) using (sb : StringBuilder) -> Unit {
+  sb.write_string("\\fB")
+  sb.write_string(roff_escape(text))
+  sb.write_string("\\fR")
+}
+
+///|
+fn write_roff_italic(text : String) using (sb : StringBuilder) -> Unit {
+  sb.write_string("\\fI")
+  sb.write_string(roff_escape(text))
+  sb.write_string("\\fR")
+}
+
+///|
+fn write_roff_help_with_meta(help : String, meta : String) using (
+  sb : StringBuilder,
+) -> Unit {
+  if !help.is_empty() {
+    sb.write_string(roff_escape(help))
+  }
+  if !meta.is_empty() {
+    if !help.is_empty() {
+      sb.write_char(' ')
+    }
+    sb.write_string(roff_escape(meta))
+  }
+  sb.write_char('\n')
+}
+
+///|
+/// Generates a troff/roff man page for `self`.
+pub fn Command::man_page(
+  self : Command,
+  section~ : Int32 = 1,
+  date~ : String = "",
+  source~ : String = "",
+) -> String {
+  let page_id = man_page_id(self)
+  let title = man_escape_quoted(page_id.to_upper())
+  let src = if !source.is_empty() {
+    source
+  } else if !self.version.is_empty() {
+    "\{self.name} \{self.version}"
+  } else {
+    self.name
+  }
+  let sec_title = man_escape_quoted(man_section_title(section))
+  given sb : StringBuilder = StringBuilder()
+  sb.write_string(
+    ".TH \"\{title}\" \{section} \"\{man_escape_quoted(date)}\" \"\{man_escape_quoted(src)}\" \"\{sec_title}\"\n",
+  )
+
+  sb.write_string(".SH NAME\n")
+  sb.write_string(roff_escape(page_id))
+  let name_about = man_single_line(self.about)
+  if !name_about.is_empty() {
+    sb.write_string(" \\- ")
+    sb.write_string(roff_escape(name_about))
+  }
+  sb.write_char('\n')
+
+  sb.write_string(".SH SYNOPSIS\n")
+  write_roff_bold(self.path)
+  let usage = format_usage_args(self)
+  if !usage.is_empty() {
+    sb.write_char(' ')
+    sb.write_string(roff_escape(usage))
+  }
+  sb.write_char('\n')
+
+  if !self.about.is_empty() {
+    sb.write_string(".SH DESCRIPTION\n")
+    sb.write_string(roff_escape(self.about))
+    sb.write_char('\n')
+  }
+
+  if !self.subcommands.is_empty() {
+    let visible = self.subcommands.filter(sc => !sc.hidden)
+    if !visible.is_empty() {
+      sb.write_string(".SH COMMANDS\n")
+      for sc in visible {
+        sb.write_string(".TP\n")
+        write_roff_bold(sc.name)
+        if !sc.aliases.is_empty() {
+          sb.write_string(" (aliases: ")
+          sb.write_string(roff_escape(sc.aliases.join(", ")))
+          sb.write_char(')')
+        }
+        sb.write_char('\n')
+        sb.write_string(roff_escape(sc.about))
+        sb.write_char('\n')
+      }
+    }
+  }
+
+  let env_entries : Array[ManEnvEntry] = []
+  let visible_args = self.args.filter(a => !a.hidden)
+  if !visible_args.is_empty() {
+    sb.write_string(".SH ARGUMENTS\n")
+    for a in visible_args {
+      if !a.env_var.is_empty() {
+        env_entries.push(
+          #(env_var = a.env_var, target = "<\{a.name}>", help = a.help),
+        )
+      }
+      sb.write_string(".TP\n")
+      write_roff_italic(format_arg_token(a))
+      sb.write_char('\n')
+      let meta = format_man_meta(
+        #(
+          default_val = a.default_val,
+          possible_values = a.possible_values,
+          env_var = a.env_var,
+          aliases = [],
+        ),
+      )
+      write_roff_help_with_meta(a.help, meta)
+    }
+  }
+
+  let all_opts = all_opts_with_builtins(self)
+  if !all_opts.is_empty() {
+    sb.write_string(".SH OPTIONS\n")
+    for o in all_opts {
+      if !o.env_var.is_empty() {
+        env_entries.push(#(env_var = o.env_var, target = o.long, help = o.help))
+      }
+      sb.write_string(".TP\n")
+      if !o.short.is_empty() {
+        write_roff_bold(o.short)
+        sb.write_string(", ")
+      }
+      write_roff_bold(opt_display_long(o))
+      if !o.value_name.is_empty() {
+        sb.write_char(' ')
+        write_roff_italic(o.value_name)
+      }
+      sb.write_char('\n')
+      let meta = format_man_meta(
+        #(
+          default_val = o.default_val,
+          possible_values = o.possible_values,
+          env_var = o.env_var,
+          aliases = o.aliases,
+        ),
+      )
+      write_roff_help_with_meta(o.help, meta)
+    }
+  }
+
+  if !env_entries.is_empty() {
+    sb.write_string(".SH ENVIRONMENT\n")
+    for entry in env_entries {
+      let #(env_var~, target~, help~) = entry
+      sb.write_string(".TP\n")
+      write_roff_bold(env_var)
+      sb.write_char('\n')
+      sb.write_string("Fallback for ")
+      sb.write_string(roff_escape(target))
+      if !help.is_empty() {
+        sb.write_string(". ")
+        sb.write_string(roff_escape(help))
+      }
+      sb.write_char('\n')
+    }
+  }
+
+  if !self.examples.is_empty() {
+    sb.write_string(".SH EXAMPLES\n")
+    for ex in self.examples {
+      let (cmd, note) = ex
+      sb.write_string(".PP\n")
+      if !note.is_empty() {
+        sb.write_string(roff_escape(note))
+        sb.write_string(":\n.br\n")
+      }
+      write_roff_bold(cmd)
+      sb.write_char('\n')
+    }
+  }
+
+  if !self.after_help.is_empty() {
+    sb.write_string(".SH NOTES\n")
+    sb.write_string(roff_escape(self.after_help))
+    sb.write_char('\n')
+  }
+
+  if !self.subcommands.is_empty() {
+    let visible = self.subcommands.filter(sc => !sc.hidden)
+    if !visible.is_empty() {
+      sb.write_string(".SH SEE ALSO\n")
+      let refs : Array[String] = []
+      for sc in visible {
+        let sub_id = man_page_id(normalize_sub_path(self.path, sc))
+        refs.push("\\fB\{roff_escape(sub_id)}\\fR(\{section})")
+      }
+      sb.write_string(refs.join(", "))
+      sb.write_char('\n')
+    }
+  }
+
+  sb.to_string()
+}
+
+///|
+priv type ManPageOpts = #(section : Int32, date : String, source : String)
+
+///|
+fn collect_man_pages(
+  spec : Command,
+  inherited : Array[Opt],
+  out : Array[(String, String)],
+) using (opts : ManPageOpts) -> Unit {
+  let #(section~, date~, source~) = opts
+  let merged = merge_global_opts(spec.options, inherited)
+  let with_globals = { ..spec, options: merged, }
+  let child_globals = collect_global_opts(merged)
+  let filename = "\{man_page_id(with_globals)}.\{section}"
+  out.push((filename, with_globals.man_page(section~, date~, source~)))
+  for sc in spec.subcommands {
+    if !sc.hidden {
+      collect_man_pages(normalize_sub_path(spec.path, sc), child_globals, out)
+    }
+  }
+}
+
+///|
+/// Recursively generates `(filename, roff_content)` man pages for `self` and
+/// every nested subcommand (e.g. `("app.1", ...)`, `("app-run.1", ...)`).
+pub fn Command::man_pages(
+  self : Command,
+  section~ : Int32 = 1,
+  date~ : String = "",
+  source~ : String = "",
+) -> Array[(String, String)] {
+  let src = if !source.is_empty() {
+    source
+  } else if !self.version.is_empty() {
+    "\{self.name} \{self.version}"
+  } else {
+    self.name
+  }
+  given opts : ManPageOpts = #(section~, date~, source = src)
+  let out : Array[(String, String)] = []
+  collect_man_pages(self, [], out)
+  out
+}

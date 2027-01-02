@@ -1,0 +1,900 @@
+///|
+test "builtin -h/--help and -V/--version shadowing, disable_help_flag, and short clusters" {
+  // Shadowing -h with --host keeps --help working and avoids duplicate -h
+  let host_cmd = @cli.Command::new(
+    "srv",
+    "Server",
+    version="1.0",
+    include_version=true,
+  ).opt(@cli.Opt::value("host", "Bind host", "<HOST>", short="h")).opt(
+    @cli.Opt::flag("verbose", "Verbose", short="V"),
+  ).opt(@cli.Opt::value("port", "Port", "<PORT>", short="p"))
+
+  guard host_cmd.parse(["-h", "localhost", "-V"]) is Matched(m1) else {
+    fail("expected shadowed -h and -V to match user opts")
+  }
+  assert_eq(m1.get_one("host"), Some("localhost"))
+  assert_true(m1.has_flag("verbose"))
+  assert_true(host_cmd.parse(["--help"]) is Help(_))
+  assert_true(host_cmd.parse(["--version"]) is Version("srv 1.0"))
+
+  // No duplicate -h / -V in help, completions, man, markdown
+  let help = host_cmd.render_help()
+  assert_true(help.contains("-h, --host"))
+  assert_true(!help.contains("-h, --help"))
+  assert_true(help.contains("    --help"))
+  assert_true(!help.contains("-V, --version"))
+  assert_true(help.contains("    --version"))
+  assert_true(!host_cmd.completions(.Zsh).contains("(-h --help)"))
+  assert_true(!host_cmd.completions(.Zsh).contains("(-V --version)"))
+  assert_true(!host_cmd.completions(.Fish).contains("-s h -l help"))
+  assert_true(!host_cmd.completions(.Fish).contains("-s V -l version"))
+  assert_true(!host_cmd.completions(.Nushell).contains("--help(-h)"))
+  assert_true(!host_cmd.completions(.Nushell).contains("--version(-V)"))
+
+  // Shadowing --help and --version completely
+  let custom_cmd = @cli.Command::new(
+    "custom",
+    "Custom",
+    version="2.0",
+    include_version=true,
+  ).opt(@cli.Opt::flag("help", "My custom help", short="h")).opt(
+    @cli.Opt::flag("version", "My custom version", short="V"),
+  )
+  guard custom_cmd.parse(["-h", "-V"]) is Matched(mc) else {
+    fail("expected custom help/version flags")
+  }
+  assert_true(mc.has_flag("help"))
+  assert_true(mc.has_flag("version"))
+  assert_true(!custom_cmd.render_help().contains("Print help"))
+  assert_true(!custom_cmd.render_help().contains("Print version"))
+
+  // disable_help_flag disables -h/--help everywhere
+  let no_help = @cli.Command::new("raw", "Raw tool", disable_help_flag=true)
+  let e_nh = expect_parse_err(() => no_help.parse(["--help"]))
+  assert_eq(e_nh.help_cmd(), "")
+  assert_true(!no_help.render_help().contains("--help"))
+  assert_true(!no_help.completions(.Bash).contains("--help"))
+  assert_true(!no_help.man_page().contains("\\-\\-help"))
+  assert_true(!no_help.markdown().contains("--help"))
+
+  // Builtin -h in short clusters (-hp, -hx, -vh) returns Help.
+  let cluster_cmd = @cli.Command::new("cl", "Cluster test").opt(
+    @cli.Opt::value("port", "Port", "<PORT>", short="p"),
+  ).opt(@cli.Opt::flag("verbose", "Verbose", short="v"))
+  assert_true(cluster_cmd.parse(["-hp"]) is Help(_))
+  assert_true(cluster_cmd.parse(["-hx"]) is Help(_))
+  assert_true(cluster_cmd.parse(["-vh"]) is Help(_))
+  // While -hp on host_cmd (where user shadowed -h) parses host="p"
+  guard host_cmd.parse(["-hp"]) is Matched(m_hp) else {
+    fail("expected shadowed -hp to parse host=p")
+  }
+  assert_eq(m_hp.get_one("host"), Some("p"))
+}
+
+///|
+test "value_delimiter preserves empty items and never silently falls back" {
+  let strict = @cli.Command::new("fetch", "Fetch").opt(
+    @cli.Opt::value(
+      "modules",
+      "Modules",
+      "<LIST>",
+      value_delimiter=",",
+      multiple=true,
+      possible_values=["os", "cpu"],
+      env_var="MODS",
+      default_val="os",
+    ),
+  )
+  let _ = expect_parse_err(() => strict.parse(["--modules", ""]))
+  let _ = expect_parse_err(() => strict.parse(["--modules", ","]))
+  let _ = expect_parse_err(() => strict.parse(["--modules", "os,,cpu"]))
+
+  let open_cmd = @cli.Command::new("split", "Split").opt(
+    @cli.Opt::value(
+      "items",
+      "Items",
+      "<LIST>",
+      value_delimiter=",",
+      multiple=true,
+      env_var="ITEMS",
+      default_val="fallback",
+    ),
+  )
+  let env = fn(k : String) -> String? {
+    if k == "ITEMS" {
+      Some("from_env")
+    } else {
+      None
+    }
+  }
+  guard open_cmd.parse(["--items", ","], env~) is Matched(m1) else {
+    fail("expected Matched")
+  }
+  assert_eq(m1.get_many("items"), ["", ""])
+  assert_eq(m1.value_source("items"), Some(Cli))
+
+  guard open_cmd.parse(["--items", ""], env~) is Matched(m2) else {
+    fail("expected Matched")
+  }
+  assert_eq(m2.get_many("items"), [""])
+  assert_eq(m2.value_source("items"), Some(Cli))
+}
+
+///|
+test "global option requires referencing subcommand-local option" {
+  let app = @cli.Command::new("db", "DB tool").opt(
+    @cli.Opt::value(
+      "format",
+      "Export format",
+      "<FMT>",
+      global=true,
+      requires=["output"],
+    ),
+  ).subcommand(
+    @cli.Command::new("export", "Export records").opt(
+      @cli.Opt::value("output", "Output file", "<FILE>"),
+    ),
+  )
+
+  guard app.parse(
+    ["--format", "json", "export", "--output", "out.json"],
+  ) is Matched(m) else {
+    fail("expected global requires satisfied by subcommand-local option")
+  }
+  assert_eq(m.get_one("format"), Some("json"))
+  assert_eq(m.child().unwrap().get_one("output"), Some("out.json"))
+
+  let e_miss = expect_parse_err(() => app.parse(["--format", "json", "export"]))
+  assert_true(e_miss.message().contains("--output"))
+}
+
+///|
+test "short option inline '=' stripping" {
+  let cmd = @cli.Command::new("net", "Network tool").opt(
+    @cli.Opt::value("port", "Port", "<PORT>", short="p"),
+  ).opt(@cli.Opt::flag("verbose", "Verbose", short="v"))
+
+  guard cmd.parse(["-p=8080"]) is Matched(m1) else { fail("expected Matched") }
+  assert_eq(m1.get_one("port"), Some("8080"))
+
+  guard cmd.parse(["-p==8080"]) is Matched(m2) else { fail("expected Matched") }
+  assert_eq(m2.get_one("port"), Some("=8080"))
+
+  guard cmd.parse(["-vp=9090"]) is Matched(m3) else { fail("expected Matched") }
+  assert_true(m3.has_flag("verbose"))
+  assert_eq(m3.get_one("port"), Some("9090"))
+
+  // Boolean flag with inline = raises clear error
+  let e_flag_eq = expect_parse_err(() => cmd.parse(["-v=true"]))
+  assert_true(e_flag_eq.message().contains("does not accept a value"))
+}
+
+///|
+test "commands with both subcommands and positional args, custom help subcommand, and help <path> --help" {
+  let app = @cli.Command::new("ed", "Editor").arg(
+    @cli.Arg::new("file", "File to open"),
+  ).subcommand(
+    @cli.Command::new("group", "Group").subcommand(
+      @cli.Command::new("start", "Start"),
+    ),
+  )
+
+  // Non-matching token falls through to positional arg when subcommand_required=false
+  guard app.parse(["main.mbt"]) is Matched(m_file) else {
+    fail("expected fallthrough to positional arg")
+  }
+  assert_eq(m_file.subcommand(), None)
+  assert_eq(m_file.arg("file"), Some("main.mbt"))
+
+  // Matching subcommand still dispatches
+  guard app.parse(["group", "start"]) is Matched(m_sub) else {
+    fail("expected subcommand dispatch")
+  }
+  assert_eq(m_sub.subcommand(), Some("group"))
+
+  // Builtin help <path> strips trailing --help / -h
+  guard app.parse(["help", "group", "--help"]) is Help(hg) else {
+    fail("expected Help(group)")
+  }
+  assert_eq(hg.path, "ed group")
+  guard app.parse(["help", "group", "start", "-h"]) is Help(hs) else {
+    fail("expected Help(start)")
+  }
+  assert_eq(hs.path, "ed group start")
+
+  // Explicit user-registered "help" subcommand is not hijacked
+  let custom_help = @cli.Command::new("mycli", "CLI").subcommand(
+    @cli.Command::new("help", "Custom help command"),
+  )
+  guard custom_help.parse(["help"]) is Matched(mh) else {
+    fail("expected user help subcommand to match")
+  }
+  assert_eq(mh.subcommand(), Some("help"))
+
+  // disable_help_subcommand lets "help" fall through to positional or fail
+  let no_help_sub = @cli.Command::new(
+    "tool",
+    "Tool",
+    disable_help_subcommand=true,
+  ).arg(@cli.Arg::new("word", "Word")).subcommand(
+    @cli.Command::new("run", "Run"),
+  )
+  guard no_help_sub.parse(["help"]) is Matched(mw) else {
+    fail("expected 'help' to bind to positional arg")
+  }
+  assert_eq(mw.arg("word"), Some("help"))
+}
+
+///|
+test "positional Arg after multiple=true Arg (cp SRC... DST)" {
+  let cp = @cli.Command::new("cp", "Copy files").arg(
+    @cli.Arg::new("SRC", "Source files", required=true, multiple=true),
+  ).arg(@cli.Arg::new("DST", "Destination", required=true))
+
+  guard cp.parse(["a.txt", "b.txt", "c.txt", "out/"]) is Matched(m1) else {
+    fail("expected cp multi-src match")
+  }
+  assert_eq(m1.args("SRC"), ["a.txt", "b.txt", "c.txt"])
+  assert_eq(m1.arg("DST"), Some("out/"))
+
+  guard cp.parse(["a.txt", "out/"]) is Matched(m2) else {
+    fail("expected cp single-src match")
+  }
+  assert_eq(m2.args("SRC"), ["a.txt"])
+  assert_eq(m2.arg("DST"), Some("out/"))
+
+  let e_one = expect_parse_err(() => cp.parse(["a.txt"]))
+  assert_true(e_one.message().contains("<DST>"))
+
+  let e_none = expect_parse_err(() => cp.parse([]))
+  assert_true(e_none.message().contains("<SRC>"))
+  assert_true(e_none.message().contains("<DST>"))
+
+  // Optional multiple before required trailing arg
+  let opt_multi = @cli.Command::new("link", "Link").arg(
+    @cli.Arg::new("EXTRA", "Extra inputs", multiple=true),
+  ).arg(@cli.Arg::new("OUT", "Output", required=true))
+  guard opt_multi.parse(["out.bin"]) is Matched(m_only_out) else {
+    fail("expected optional multiple to yield 0 when only 1 token")
+  }
+  assert_eq(m_only_out.args("EXTRA"), [])
+  assert_eq(m_only_out.arg("OUT"), Some("out.bin"))
+}
+
+///|
+test "parse_double precision/scientific/overflow, parse_i32/i64 leading +, defensive copies, and error context" {
+  // Leading '+' on integers
+  assert_eq(@cli.parse_i32("+42"), Some(42))
+  assert_eq(@cli.parse_i64("+9000000000"), Some(9000000000L))
+  assert_true(@cli.parse_i32("+") is None)
+  assert_true(@cli.parse_i64("+") is None)
+
+  // Scientific notation & long fractional digits (no NaN)
+  let valid_doubles : Array[#(raw : String, expected : Double)] = [
+    #(raw = "1e-5", expected = 0.00001),
+    #(raw = "2.5E+3", expected = 2500.0),
+    #(raw = "-1.2e4", expected = -12000.0),
+    #(raw = "+.5e2", expected = 50.0),
+  ]
+  for c in valid_doubles {
+    let #(raw~, expected~) = c
+    assert_eq(@cli.parse_double(raw), Some(expected))
+  }
+  let long_frac = "0." + "1234567890".repeat(40)
+  guard @cli.parse_double(long_frac) is Some(lf) else {
+    fail("expected long fraction to parse without NaN")
+  }
+  assert_true(!lf.is_nan() && lf > 0.1234 && lf < 0.1235)
+  let tiny = "0." + "0".repeat(400) + "5"
+  assert_eq(@cli.parse_double(tiny), Some(0.0))
+  // Reject Infinity/NaN overflow and malformed exponents
+  for bad in ["1e309", "1e99999999", "NaN", "Infinity", "1e", "1e+"] {
+    assert_true(@cli.parse_double(bad) is None)
+  }
+
+  // Defensive copies on Matches getters + rich error context
+  let cmd = @cli.Command::new("calc", "Calc").opt(
+    @cli.Opt::value("tag", "Tag", "<T>", multiple=true),
+  ).arg(@cli.Arg::new("num", "Number", required=true))
+  guard cmd.parse(["--tag", "a", "--", "bad"]) is Matched(m) else {
+    fail("expected Matched")
+  }
+  let p = m.positionals()
+  p.push("mutated")
+  assert_eq(m.positionals(), ["bad"])
+  let r = m.remaining()
+  r.push("mutated")
+  assert_eq(m.remaining(), ["bad"])
+  let gm = m.get_many("tag")
+  gm.push("mutated")
+  assert_eq(m.get_many("tag"), ["a"])
+  let ga = m.args("num")
+  ga.push("mutated")
+  assert_eq(m.args("num"), ["bad"])
+
+  let e_num = expect_parse_err(() => m.arg_i32("num"))
+  assert_true(e_num.usage().contains("calc"))
+  assert_eq(e_num.help_cmd(), "calc --help")
+}
+
+///|
+test "shell completions fixes across Bash, Zsh, Fish, and Nushell" {
+  let app = @cli.Command::new(
+    "mytool",
+    "Line one\nLine two",
+    version="1.0",
+    include_version=true,
+  ).opt(
+    @cli.Opt::value(
+      "config",
+      "Path with 'quote': $HOME [v1]",
+      "<PATH>",
+      short="c",
+      value_hint=FilePath,
+    ),
+  ).opt(
+    @cli.Opt::value(
+      "header",
+      "Header value",
+      "<HDR>",
+      short="H",
+      multiple=true,
+    ),
+  ).opt(
+    @cli.Opt::value("mode", "Mode", "<MODE>", possible_values=["a\"b", "fast"]),
+  ).subcommand(
+    @cli.Command::new("run", "Run it", aliases=["r"]).opt(
+      @cli.Opt::value("port", "Listen port", "<PORT>"),
+    ).arg(@cli.Arg::new("extra", "Extra\nfiles", multiple=true)),
+  ).subcommand(
+    @cli.Command::new("svc", "Service").subcommand(
+      @cli.Command::new("leaf", "Leaf with no args"),
+    ),
+  )
+
+  let completion_checks : Array[#(
+    shell : @cli.Shell,
+    must_contain : Array[String],
+    must_omit : Array[String],
+  )] = [
+    #(
+      shell = @cli.Shell::Bash,
+      must_contain = [
+        "run|r) cmd_path=\"$cmd_path run\" ;;",
+        "skip_next=1",
+        "--mode=*)",
+        "--port) COMPREPLY=(); return 0 ;;",
+        "a\\\"b",
+      ],
+      must_omit = [],
+    ),
+    #(
+      shell = @cli.Shell::Zsh,
+      must_contain = [
+        "local context state state_descr line",
+        "typeset -A opt_args",
+        "{-c+,--config=}",
+        "'*'{-H+,--header=}",
+        "'\\''quote'\\''\\: \\$HOME \\[v1\\]",
+      ],
+      must_omit = ["\\\n}", "\\\n    \n"],
+    ),
+    #(
+      shell = @cli.Shell::Fish,
+      must_contain = [
+        "not __fish_seen_subcommand_from run r svc",
+        "__fish_seen_subcommand_from run r",
+        "__fish_seen_subcommand_from svc; and not __fish_seen_subcommand_from leaf",
+        "\\'quote\\'",
+      ],
+      must_omit = [],
+    ),
+    #(
+      shell = @cli.Shell::Nushell,
+      must_contain = [
+        "# Line one\n# Line two\n",
+        "  ...extra: string # Extra files\n",
+        "\"a\\\"b\"",
+      ],
+      must_omit = ["...extra?:"],
+    ),
+  ]
+  for chk in completion_checks {
+    let #(shell~, must_contain~, must_omit~) = chk
+    let script = app.completions(shell)
+    for s in must_contain {
+      assert_true(script.contains(s))
+    }
+    for s in must_omit {
+      assert_true(!script.contains(s))
+    }
+  }
+
+  // Standalone command with NO subcommands does NOT use __fish_use_subcommand
+  let standalone = @cli.Command::new("solo", "Solo tool").opt(
+    @cli.Opt::flag("loud", "Loud", short="l"),
+  )
+  let solo_fish = standalone.completions(.Fish)
+  assert_true(!solo_fish.contains("__fish_use_subcommand"))
+  assert_true(solo_fish.contains("complete -c solo -s l -l loud"))
+}
+
+///|
+test "help wrapping, usage consistency, boolean env trimming, man, markdown, and Command::new sub_path" {
+  // Command::new normalizes subcommand paths immediately
+  let tree = @cli.Command::new(
+    "root",
+    "First line\nSecond line",
+    subcommands=[
+      @cli.Command::new(
+        "a",
+        "Sub A",
+        subcommands=[@cli.Command::new("b", "Sub B")],
+      ),
+    ],
+  )
+  assert_eq(tree.subcommands[0].path, "root a")
+  assert_eq(tree.subcommands[0].subcommands[0].path, "root a b")
+
+  // Usage: [COMMAND] when !subcommand_required, <COMMAND> when subcommand_required=true
+  assert_true(tree.usage().contains("[COMMAND]"))
+  let req_sub = @cli.Command::new(
+    "req",
+    "Req",
+    subcommand_required=true,
+    subcommands=[@cli.Command::new("go", "Go")],
+  )
+  assert_true(req_sub.usage().contains("<COMMAND>"))
+
+  // Usage omits [OPTIONS] when all options are hidden, shows ... on multiple args
+  let hid_cmd = @cli.Command::new("hid", "Hid").opt(
+    @cli.Opt::flag("secret", "Secret", hidden=true),
+  ).arg(@cli.Arg::new("files", "Files", required=true, multiple=true))
+  assert_eq(hid_cmd.usage(), "hid <files>...")
+  assert_true(hid_cmd.man_page().contains("\\fBhid\\fR <files>..."))
+  assert_true(!hid_cmd.man_page().contains("[OPTIONS]"))
+
+  // wrap_words preserves explicit \n in help descriptions
+  let nl_cmd = @cli.Command::new("nl", "NL").opt(
+    @cli.Opt::flag("foo", "Line alpha\nLine beta"),
+  )
+  let nl_help = nl_cmd.render_help()
+  assert_true(nl_help.contains("Line alpha\n"))
+  assert_true(nl_help.contains("Line beta"))
+
+  // Boolean env var trimming & false values ("0", "false", "no", "off", "")
+  let bcmd = @cli.Command::new("b", "Bool env").opt(
+    @cli.Opt::flag("dbg", "Debug", env_var="DBG"),
+  ).opt(@cli.Opt::flag("color", "Color", negatable=true, env_var="COL"))
+  for fval in [" 0 ", " FALSE ", "no", " Off ", "   ", ""] {
+    guard bcmd.parse(
+      [],
+      env=k => {
+        if k == "DBG" || k == "COL" {
+          Some(fval)
+        } else {
+          None
+        }
+      },
+    ) is Matched(mb) else {
+      fail("expected Matched")
+    }
+    assert_true(!mb.has_flag("dbg"))
+    assert_eq(mb.get_bool("color"), Some(false))
+  }
+
+  // Man page: roff quote escaping "", section header, single-line NAME, no leading space
+  let man_cmd = @cli.Command::new("my\"app", "First line\nSecond line").opt(
+    @cli.Opt::value("x", "", "<X>", default_val="1"),
+  )
+  let man5 = man_cmd.man_page(section=5, date="2026-01-01", source="src \"v1\"")
+  assert_true(
+    man5.contains(
+      ".TH \"MY\"\"APP\" 5 \"2026-01-01\" \"src \"\"v1\"\"\" \"File Formats\"",
+    ),
+  )
+  assert_true(man5.contains(".SH NAME\nmy\"app \\- First line Second line\n"))
+  // No leading space on line after .TP option header when help is empty
+  assert_true(!man5.contains("\n [default: 1]"))
+  assert_true(man5.contains("\n[default: 1]"))
+
+  // Markdown cell escaping
+  let md_cmd = @cli.Command::new("md", "MD").opt(
+    @cli.Opt::flag("pipe", "Use a|b and <tag>\\path"),
+  )
+  let md = md_cmd.markdown()
+  assert_true(md.contains("Use a\\|b and &lt;tag&gt;\\\\path"))
+}
+
+///|
+test "ArgGroup, default_missing_value, ValueParser, help_heading, subcommand_negates_reqs, Theme" {
+  // ArgGroup (mutually exclusive + required-one-of + mixed opt & arg)
+  let grp_cmd = @cli.Command::new("send", "Send payload").opt(
+    @cli.Opt::value("file", "From file", "<FILE>"),
+  ).opt(@cli.Opt::value("url", "From URL", "<URL>")).arg(
+    @cli.Arg::new("inline", "Inline text"),
+  ).group(
+    @cli.ArgGroup::new("source", args=["file", "url", "inline"], required=true),
+  )
+
+  let e_g_miss = expect_parse_err(() => grp_cmd.parse([]))
+  assert_true(e_g_miss.message().contains("one of the following"))
+  assert_true(e_g_miss.tip().contains("source"))
+
+  let e_g_conf = expect_parse_err(
+    () => { grp_cmd.parse(["--file", "a", "--url", "https://x"]) },
+  )
+  assert_true(e_g_conf.message().contains("cannot be used with"))
+
+  let e_g_mixed = expect_parse_err(() => grp_cmd.parse(["--file", "a", "hi"]))
+  assert_true(e_g_mixed.message().contains("<inline>"))
+
+  guard grp_cmd.parse(["hello"]) is Matched(m_in) else {
+    fail("expected inline arg to satisfy required group")
+  }
+  assert_eq(m_in.arg("inline"), Some("hello"))
+
+  // default_missing_value on Opt
+  let dmv_cmd = @cli.Command::new("ls", "List").opt(
+    @cli.Opt::value(
+      "color",
+      "Colorize",
+      "<WHEN>",
+      short="c",
+      default_val="auto",
+      default_missing_value="always",
+      possible_values=["auto", "always", "never"],
+    ),
+  ).opt(@cli.Opt::flag("all", "Show all", short="a"))
+
+  guard dmv_cmd.parse([]) is Matched(d0) else { fail("expected Matched") }
+  assert_eq(d0.get_one("color"), Some("auto"))
+  assert_eq(d0.value_source("color"), Some(Default))
+
+  guard dmv_cmd.parse(["--color"]) is Matched(d1) else {
+    fail("expected Matched")
+  }
+  assert_eq(d1.get_one("color"), Some("always"))
+  assert_eq(d1.value_source("color"), Some(Cli))
+
+  guard dmv_cmd.parse(["--color", "--all"]) is Matched(d2) else {
+    fail("expected Matched")
+  }
+  assert_eq(d2.get_one("color"), Some("always"))
+  assert_true(d2.has_flag("all"))
+
+  guard dmv_cmd.parse(["--color=never"]) is Matched(d3) else {
+    fail("expected Matched")
+  }
+  assert_eq(d3.get_one("color"), Some("never"))
+
+  guard dmv_cmd.parse(["-c", "-a"]) is Matched(d4) else {
+    fail("expected Matched")
+  }
+  assert_eq(d4.get_one("color"), Some("always"))
+  assert_true(d4.has_flag("all"))
+
+  // ValueParser parse-time validation with usage/help_cmd
+  let vp_cmd = @cli.Command::new("vp", "Typed validation").opt(
+    @cli.Opt::value("port", "Port", "<PORT>", value_parser=RangeI32(1, 65535)),
+  ).opt(@cli.Opt::value("flag", "Bool", "<B>", value_parser=Bool)).opt(
+    @cli.Opt::value("name", "Name", "<S>", value_parser=NonEmpty),
+  ).opt(
+    @cli.Opt::value(
+      "big",
+      "Big",
+      "<N>",
+      value_parser=RangeI64(0L, 10000000000L),
+    ),
+  ).arg(@cli.Arg::new("ratio", "Ratio", value_parser=Double))
+
+  {
+    given cmd : @cli.Command = vp_cmd
+    let mvp = parse_matched(
+      [
+        "--port",
+        "8080",
+        "--flag",
+        "yes",
+        "--name",
+        "ok",
+        "--big",
+        "5000000000",
+        "2.5e-1",
+      ],
+    )
+    assert_eq(mvp.get_i32("port"), Some(8080))
+    assert_eq(mvp.arg_double("ratio"), Some(0.25))
+
+    let e_rng = parse_err(["--port", "70000"])
+    assert_true(e_rng.message().contains("out of range"))
+    assert_true(e_rng.usage().contains("vp"))
+    assert_eq(e_rng.help_cmd(), "vp --help")
+
+    let vp_errs : Array[#(argv : Array[String], needle : String)] = [
+      #(argv = ["--name", ""], needle = "cannot be empty"),
+      #(argv = ["--flag", "maybe"], needle = "invalid boolean"),
+      #(argv = ["not-a-float"], needle = "invalid number"),
+    ]
+    for c in vp_errs {
+      let #(argv~, needle~) = c
+      assert_true(parse_err(argv).message().contains(needle))
+    }
+  }
+
+  // help_heading grouped sections
+  let hd_cmd = @cli.Command::new("build", "Build project").opt(
+    @cli.Opt::flag(
+      "release",
+      "Release build",
+      help_heading="Compilation Options",
+    ),
+  ).opt(
+    @cli.Opt::value(
+      "out",
+      "Output dir",
+      "<DIR>",
+      help_heading="Output Options",
+    ),
+  ).arg(@cli.Arg::new("entry", "Entry point", help_heading="Input Arguments"))
+  let hd_help = hd_cmd.render_help()
+  assert_true(hd_help.contains("Input Arguments:\n"))
+  assert_true(hd_help.contains("Compilation Options:\n"))
+  assert_true(hd_help.contains("Output Options:\n"))
+
+  // Arg parity: env_var, value_delimiter, hidden, conflicts_with, requires, allow_hyphen_values
+  let arg_cmd = @cli.Command::new("grep", "Search").opt(
+    @cli.Opt::flag("ignore-case", "Case insensitive", short="i"),
+  ).opt(@cli.Opt::flag("count", "Count only")).arg(
+    @cli.Arg::new(
+      "pattern",
+      "Regex pattern",
+      allow_hyphen_values=true,
+      env_var="GREP_PAT",
+      value_delimiter=",",
+    ),
+  ).arg(
+    @cli.Arg::new(
+      "hidden_arg",
+      "Secret arg",
+      hidden=true,
+      conflicts_with=["count"],
+    ),
+  )
+
+  guard arg_cmd.parse(["-i", "-foo,bar"]) is Matched(ma1) else {
+    fail("expected Arg allow_hyphen_values + value_delimiter")
+  }
+  assert_true(ma1.has_flag("ignore-case"))
+  assert_eq(ma1.args("pattern"), ["-foo", "bar"])
+
+  guard arg_cmd.parse(
+    [],
+    env=k => {
+      if k == "GREP_PAT" {
+        Some("x,y")
+      } else {
+        None
+      }
+    },
+  ) is Matched(ma2) else {
+    fail("expected Arg env_var fallback")
+  }
+  assert_eq(ma2.args("pattern"), ["x", "y"])
+  assert_eq(ma2.arg_source("pattern"), Some(Env))
+
+  let e_aconf = expect_parse_err(() => arg_cmd.parse(["--count", "pat", "sec"]))
+  assert_true(e_aconf.message().contains("<hidden_arg>"))
+  assert_true(e_aconf.message().contains("--count"))
+  assert_true(!arg_cmd.render_help().contains("hidden_arg"))
+
+  // subcommand_negates_reqs
+  let neg_req = @cli.Command::new(
+    "ctl",
+    "Control",
+    subcommand_negates_reqs=true,
+  ).opt(
+    @cli.Opt::value("token", "Auth token", "<TOK>", global=true, required=true),
+  ).arg(@cli.Arg::new("target", "Target", required=true)).subcommand(
+    @cli.Command::new("completions", "Generate completions"),
+  )
+
+  // Without subcommand, both --token and <target> are required
+  let _ = expect_parse_err(() => neg_req.parse([]))
+  // With subcommand, parent requirements are negated
+  guard neg_req.parse(["completions"]) is Matched(m_neg) else {
+    fail("expected subcommand_negates_reqs to bypass parent requirements")
+  }
+  assert_eq(m_neg.subcommand(), Some("completions"))
+
+  // Theme::from_level + Eq/Debug
+  let t_none = @cli.Theme::from_level(None)
+  let t_plain = @cli.Theme::plain()
+  assert_eq(t_none, t_plain)
+  assert_eq(t_none.error("boom"), "boom")
+  let t_16 = @cli.Theme::from_level(Basic16)
+  assert_true(t_16 != t_none)
+  assert_true(t_16.error("boom").contains("\u{1b}["))
+}
+
+///|
+test "review regressions: duplicate global value opt, -h=/-V= rejection, and Bash cmd_path from spec.path" {
+  // Duplicate non-multiple global value option across parent & subcommand rejected unless overrides_self/multiple
+  let gcmd = @cli.Command::new("app", "App").opt(
+    @cli.Opt::value("val", "Strict global", "<VAL>", global=true),
+  ).opt(
+    @cli.Opt::value(
+      "ovr",
+      "Overridable global",
+      "<VAL>",
+      global=true,
+      overrides_self=true,
+    ),
+  ).opt(
+    @cli.Opt::value("tag", "Multi global", "<TAG>", global=true, multiple=true),
+  ).subcommand(
+    @cli.Command::new("run", "Run").subcommand(
+      @cli.Command::new("inner", "Inner"),
+    ),
+  )
+
+  let e_dup_glob = expect_parse_err(
+    () => { gcmd.parse(["--val", "a", "run", "--val", "b"]) },
+  )
+  assert_true(e_dup_glob.message().contains("cannot be used multiple times"))
+
+  // Also rejected across grandparent -> grandchild
+  let e_dup_deep = expect_parse_err(
+    () => { gcmd.parse(["--val", "a", "run", "inner", "--val", "b"]) },
+  )
+  assert_true(e_dup_deep.message().contains("cannot be used multiple times"))
+
+  // Single parent global inherits to child when child omits it.
+  guard gcmd.parse(["--val", "a", "--ovr", "x", "run"]) is Matched(m_inh) else {
+    fail("expected inherited globals to match")
+  }
+  assert_eq(m_inh.child().unwrap().get_one("val"), Some("a"))
+  assert_eq(m_inh.child().unwrap().get_one("ovr"), Some("x"))
+
+  // overrides_self=true allows child override; multiple=true accumulates both
+  guard gcmd.parse(
+    ["--ovr", "x", "--tag", "t1", "run", "--ovr", "y", "--tag", "t2"],
+  ) is Matched(m_ok) else {
+    fail("expected overrides_self and multiple globals to match")
+  }
+  assert_eq(m_ok.get_one("ovr"), Some("y"))
+  assert_eq(m_ok.child().unwrap().get_one("ovr"), Some("y"))
+  assert_eq(m_ok.get_many("tag"), ["t1", "t2"])
+  assert_eq(m_ok.child().unwrap().get_many("tag"), ["t1", "t2"])
+
+  // Built-in -h=foo / -V=foo / -vh=foo / -Vh=foo reject values.
+  {
+    given cmd : @cli.Command = @cli.Command::new(
+      "hv",
+      "Help/version test",
+      version="1.0",
+      include_version=true,
+    ).opt(@cli.Opt::flag("verbose", "Verbose", short="v"))
+
+    for bad in ["-h=foo", "-V=foo", "-vh=foo", "-Vh=foo"] {
+      assert_true(
+        parse_err([bad]).message().contains("does not accept a value"),
+      )
+    }
+  }
+
+  // Bash completion initializes cmd_path from spec.path (not spec.name)
+  let sub_only = @cli.Command::new(
+    "sub",
+    "Subcommand root",
+    path="parent sub",
+  ).subcommand(@cli.Command::new("leaf", "Leaf"))
+  let bash = sub_only.completions(.Bash)
+  assert_true(bash.contains("cmd_path=\"parent sub\""))
+  assert_true(bash.contains("\"parent sub\""))
+  assert_true(bash.contains("\"parent sub leaf\""))
+}
+
+///|
+test "render_help handles layout, wrapping, long_help, aliases, and CJK width" {
+  // Per-section longest (no 30-char cutoff) & consistent 4-space --long alignment
+  let sub_desc = "Sync all sources, run verification checks, and emit lowered output cleanly."
+  let app = @cli.Command::new("tool", "Example tool").opt(
+    @cli.Opt::value("very-long-option", "A long option description", "<VALUE>"),
+  ).subcommand(
+    @cli.Command::new("new", "Create project", aliases=["n"]),
+  ).subcommand(@cli.Command::new("build", sub_desc))
+  let h100 = app.render_help(term_width=100)
+  // Commands longest = 5 ("build") -> "  build  " + sub_desc (9 + 73 = 82 <= 100)
+  assert_true(h100.contains("  build  \{sub_desc}\n"))
+  // Subcommand aliases appear on the right side of the description, not in the left column
+  assert_true(h100.contains("  new    Create project [aliases: n]\n"))
+  // Long-only option always reserves 4-space SHORT_SIZE column under "-h, --help"
+  let no_short = @cli.Command::new(
+    "ns",
+    "No short flags",
+    disable_help_flag=true,
+  ).opt(
+    @cli.Opt::value(
+      "format",
+      "Output format",
+      "<FMT>",
+      default_val="human",
+      possible_values=["human", "short", "json", "json-diagnostic-short"],
+    ),
+  )
+  let ns_140 = no_short.render_help(term_width=140)
+  assert_true(ns_140.contains("\n      --format <FMT>  Output format"))
+
+  // term_width=0 disables wrapping completely; max_term_width caps width
+  let long_desc = "This description is deliberately longer than one hundred columns total so that clamping to 100 would wrap it unnecessarily."
+  let wide = @cli.Command::new("w", "Wide").opt(
+    @cli.Opt::flag("alpha", long_desc),
+  )
+  assert_true(wide.render_help(term_width=0).contains("\{long_desc}\n"))
+  assert_true(wide.render_help(term_width=140).contains("\{long_desc}\n"))
+  assert_false(
+    wide.render_help(term_width=140, max_term_width=90).contains(
+      "\{long_desc}\n",
+    ),
+  )
+
+  // Automatic 40% next_line_help switch on narrow terminals.
+  let opt_app = @cli.Command::new("build-tool", "Build tool").opt(
+    @cli.Opt::value(
+      "message-format",
+      "Error format",
+      "<FMT>",
+      possible_values=[
+        "human",
+        "short",
+        "json",
+        "json-diagnostic-short",
+        "json-render-diagnostics",
+      ],
+    ),
+  ).subcommand(@cli.Command::new("run", "Run the current package"))
+  let h65 = opt_app.render_help(term_width=65)
+  // Options taken = 4 + 20 + 4 = 28 -> 28/65 = 43.1% > 40%, switches to 10-space next-line indent
+  assert_true(
+    h65.contains("      --message-format <FMT>\n          Error format"),
+  )
+  assert_true(h65.contains("  -h, --help\n          Print help"))
+  // Commands taken = 3 + 4 = 7 -> 7/65 = 10.8% <= 40%, stays inline
+  assert_true(h65.contains("  run  Run the current package"))
+
+  // Word-by-word wrapping inside styled [possible values: ...]
+  let styled_help = opt_app.render_help(
+    theme=@cli.Theme::default(enabled=true),
+    term_width=100,
+  )
+  for line in styled_help.split("\n") {
+    assert_true(@ansi.visible_len(line.to_owned()) <= 100)
+  }
+  assert_true(
+    @ansi.strip_ansi(styled_help).contains("json-render-diagnostics]"),
+  )
+
+  // long_help=true uses next_line_help with blank lines for Options, keeps Commands compact
+  let lh = app.render_help(term_width=100, long_help=true)
+  assert_true(lh.contains("  new    Create project [aliases: n]\n"))
+  assert_true(
+    lh.contains(
+      "      --very-long-option <VALUE>\n          A long option description\n\n  -h, --help\n          Print help",
+    ),
+  )
+
+  // CJK double-width display width wrapping does not overflow term_width
+  let cjk = @cli.Command::new("cj", "CJK test").opt(
+    @cli.Opt::flag("desc", "中文 测试 说明 用于 验证 双宽 字符 换行 宽度 计算 是否 准确"),
+  )
+  let cjk_help = cjk.render_help(term_width=36)
+  // longest = 10 ("    --desc"), taken = 14 -> 14/36 = 38.9% <= 40% -> inline with 14-space continuation
+  assert_true(cjk_help.contains("\n              "))
+  // Verify wrapping happened earlier than char-count-only width would trigger
+  assert_true(
+    cjk_help.contains("\n              换行") ||
+      cjk_help.contains("\n              宽度"),
+  )
+}

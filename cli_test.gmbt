@@ -1,0 +1,854 @@
+///|
+fn sample_app() -> @cli.Command {
+  @cli.Command::new(
+    "demo",
+    "Demo CLI application",
+    version="0.1.0",
+    include_version=true,
+  ).opt(@cli.Opt::flag("verbose", "Enable verbose logs", short="v")).opt(
+    @cli.Opt::value(
+      "color",
+      "Control colored output",
+      "<WHEN>",
+      global=true,
+      overrides_self=true,
+      default_val="auto",
+      possible_values=["auto", "always", "never"],
+    ),
+  ).opt(
+    @cli.Opt::value(
+      "config",
+      "Path to config file",
+      "<PATH>",
+      short="c",
+      value_hint=FilePath,
+    ),
+  ).subcommand(
+    @cli.Command::new("run", "Run a task", aliases=["r"]).opt(
+      @cli.Opt::flag("background", "Detach to background", short="d"),
+    ).opt(@cli.Opt::flag("replace", "Replace existing", short="r")).opt(
+      @cli.Opt::value("port", "Listen port", "<PORT>", env_var="DEMO_PORT"),
+    ).arg(@cli.Arg::new("target", "Task target", required=true)),
+  ).subcommand(
+    @cli.Command::new("service", "Manage background services").subcommand(
+      @cli.Command::new("start", "Start service"),
+    ),
+  ).example("demo run -dr web", note="start web task in background")
+}
+
+///|
+fn[T] expect_parse_err(
+  f : () -> T raise @cli.ParseError,
+) -> @cli.ParseError raise {
+  let mut caught : @cli.ParseError? = None
+  try {
+    ignore(f())
+  } catch {
+    err => caught = Some(err)
+  }
+  match caught {
+    Some(err) => err
+    None => fail("expected ParseError")
+  }
+}
+
+///|
+fn parse_err(argv : Array[String]) using (
+  cmd : @cli.Command,
+) -> @cli.ParseError raise {
+  expect_parse_err(() => cmd.parse(argv))
+}
+
+///|
+fn parse_matched(argv : Array[String]) using (
+  cmd : @cli.Command,
+) -> @cli.Matches raise {
+  guard cmd.parse(argv) is Matched(m) else { fail("expected Matched") }
+  m
+}
+
+///|
+priv type ShellCheck = #(shell : @cli.Shell, snippets : Array[String])
+
+///|
+priv type SuggestCase = #(input : String, expected : String?)
+
+///|
+priv type TipCase = #(argv : Array[String], tip : String)
+
+///|
+test "fluent Command, global options, normalized names, and typed getters" {
+  let app = sample_app()
+  let res = app.parse(
+    ["r", "-dr", "--color=always", "web"],
+    env=k => {
+      if k == "DEMO_PORT" {
+        Some("8080")
+      } else {
+        None
+      }
+    },
+  )
+  guard res is Matched(m) else { fail("expected Matched") }
+  assert_eq(m.subcommand(), Some("run"))
+  let sub = m.child().unwrap()
+  assert_true(sub.has_flag("background"))
+  assert_true(sub.has_flag("--replace"))
+  assert_eq(sub.get_one("color"), Some("always"))
+  assert_eq(sub.get_i32("port"), Some(8080))
+  assert_eq(sub.get_i32("--port"), Some(8080))
+  assert_eq(sub.arg("target"), Some("web"))
+
+  // Invalid integer raises descriptive ParseError rather than silently dropping to None
+  guard app.parse(["run", "--port", "abc", "web"]) is Matched(m_bad) else {
+    fail("expected Matched")
+  }
+  let _ = expect_parse_err(() => m_bad.child().unwrap().get_i32("port"))
+
+  assert_eq(app.resolve(["service", "start"]).path, "demo service start")
+  guard app.parse(["--help"]) is Help(hs) else { fail("expected Help") }
+  assert_eq(hs.name, "demo")
+  guard app.parse(["-V"]) is Version(v) else { fail("expected Version") }
+  assert_eq(v, "demo 0.1.0")
+}
+
+///|
+test "validation and ParseError::render" {
+  given cmd : @cli.Command = sample_app()
+  let e1 = parse_err(["--color=rainbow"])
+  assert_true(e1.message().contains("rainbow"))
+
+  let e2 = parse_err(["rnu"])
+  assert_true(e2.tip().contains("run"))
+
+  let rendered = e2.render(theme=@cli.Theme::default(enabled=true))
+  assert_true(rendered.contains("\u{1b}["))
+  assert_true(rendered.contains("tip:"))
+}
+
+///|
+test "render_help and recursive shell completions" {
+  let app = sample_app()
+  let help = app.render_help(term_width=80)
+  for section in ["Usage:", "Commands:", "Options:", "Examples:"] {
+    assert_true(help.contains(section))
+  }
+
+  let shell_parses : Array[#(raw : String, expected : @cli.Shell?)] = [
+    #(raw = "bash", expected = Some(@cli.Shell::Bash)),
+    #(raw = "nu", expected = Some(@cli.Shell::Nushell)),
+    #(raw = "nushell", expected = Some(@cli.Shell::Nushell)),
+    #(raw = "powershell", expected = None),
+  ]
+  for c in shell_parses {
+    let #(raw~, expected~) = c
+    assert_eq(@cli.Shell::parse(raw), expected)
+  }
+
+  let checks : Array[ShellCheck] = [
+    #(
+      shell = @cli.Shell::Bash,
+      snippets = [
+        "complete -F _demo_completions demo",
+        "\"demo service start\"",
+        "auto always never",
+        "compgen -f",
+      ],
+    ),
+    #(
+      shell = @cli.Shell::Zsh,
+      snippets = [
+        "#compdef demo",
+        "_demo_service_start",
+        ":<PATH>:_files",
+        "(auto always never)",
+      ],
+    ),
+    #(
+      shell = @cli.Shell::Fish,
+      snippets = [
+        "complete -c demo",
+        "__fish_seen_subcommand_from service",
+        "auto always never",
+        "-r -F",
+      ],
+    ),
+    #(
+      shell = @cli.Shell::Nushell,
+      snippets = [
+        "export extern \"demo\"",
+        "export extern \"demo service start\"",
+        "nu_complete_demo___color",
+        "--config(-c): path",
+      ],
+    ),
+  ]
+  for chk in checks {
+    let #(shell~, snippets~) = chk
+    let script = app.completions(shell)
+    for s in snippets {
+      assert_true(script.contains(s))
+    }
+  }
+}
+
+///|
+test "man page and markdown reference generation" {
+  let app = sample_app()
+  let man = app.man_page(section=1, date="2026-12-21")
+  assert_true(man.contains(".TH \"DEMO\" 1 \"2026-12-21\""))
+  assert_true(man.contains(".SH NAME\ndemo \\- Demo CLI application"))
+  assert_true(man.contains(".SH OPTIONS"))
+  assert_true(man.contains("\\-\\-color"))
+  assert_true(man.contains(".SH EXAMPLES"))
+  assert_true(man.contains(".SH SEE ALSO"))
+
+  let pages = app.man_pages()
+  assert_eq(pages.length(), 4)
+  assert_eq(pages[0].0, "demo.1")
+  assert_eq(pages[1].0, "demo-run.1")
+  assert_eq(pages[2].0, "demo-service.1")
+  assert_eq(pages[3].0, "demo-service-start.1")
+  assert_true(pages[1].1.contains(".SH ENVIRONMENT"))
+  assert_true(pages[1].1.contains("DEMO_PORT"))
+
+  let md = app.markdown()
+  assert_true(md.contains("# `demo`"))
+  assert_true(md.contains("## `demo service`"))
+  assert_true(md.contains("### `demo service start`"))
+  assert_true(md.contains("| `--color` `<WHEN>` |"))
+}
+
+///|
+test "numeric parsers and extract_color_arg" {
+  assert_eq(@cli.parse_i32("-42"), Some(-42))
+  assert_true(@cli.parse_i32("999999999999") is None)
+  assert_eq(@cli.parse_double("3.5"), Some(3.5))
+  assert_true(@cli.parse_double("abc") is None)
+
+  let (mode, rest) = @cli.extract_color_arg(
+    ["--color=always", "sub", "--", "--color=never"],
+  )
+  assert_eq(mode, Always)
+  assert_eq(rest, ["sub", "--", "--color=never"])
+}
+
+///|
+test "damerau_levenshtein, suggest, and suggest_many tiered ranking" {
+  let dl_cases : Array[#(a : String, b : String, dist : Int32)] = [
+    #(a = "valdiate", b = "validate", dist = 1),
+    #(a = "docotr", b = "doctor", dist = 1),
+    #(a = "rnu", b = "run", dist = 1),
+    #(a = "hlep", b = "help", dist = 1),
+  ]
+  for c in dl_cases {
+    let #(a~, b~, dist~) = c
+    assert_eq(@cli.damerau_levenshtein(a, b), dist)
+  }
+
+  let cmds = [
+    "daemon",
+    "validate",
+    "doctor",
+    "control-center",
+    "record",
+    "run",
+    "volume",
+    "completions",
+    "help",
+  ]
+  let cmd_cases : Array[SuggestCase] = [
+    #(input = "valdiate", expected = Some("validate")),
+    #(input = "DAEMON", expected = Some("daemon")),
+    #(input = "vol", expected = Some("volume")),
+    #(input = "comp", expected = Some("completions")),
+    #(input = "cc", expected = Some("control-center")),
+    #(input = "restart", expected = None),
+    #(input = "zzzzzzzz", expected = None),
+  ]
+  for c in cmd_cases {
+    let #(input~, expected~) = c
+    assert_eq(@cli.suggest(input, cmds), expected)
+  }
+
+  let flags = [
+    "--debug",
+    "--background",
+    "--config",
+    "--log-level",
+    "--replace",
+  ]
+  let flag_cases : Array[SuggestCase] = [
+    #(input = "--Debug", expected = Some("--debug")),
+    #(input = "--log_level", expected = Some("--log-level")),
+    #(input = "--repl", expected = Some("--replace")),
+    #(input = "--bg", expected = Some("--background")),
+    #(input = "--cfg", expected = Some("--config")),
+    #(input = "-debug", expected = Some("--debug")),
+  ]
+  for c in flag_cases {
+    let #(input~, expected~) = c
+    assert_eq(@cli.suggest(input, flags), expected)
+  }
+
+  let multi = @cli.suggest_many("v", ["volume", "verbose"], max_results=3)
+  assert_eq(multi, [])
+  let tied = @cli.suggest_many("cat", ["bat", "hat", "mat"], max_results=2)
+  assert_eq(tied, ["bat", "hat"])
+}
+
+///|
+test "smart flag, short-flag, single-dash, and subcommand-option diagnostics" {
+  given cmd : @cli.Command = sample_app()
+
+  let tip_cases : Array[TipCase] = [
+    #(argv = ["--hlep"], tip = "--help"),
+    #(argv = ["--versoin"], tip = "--version"),
+    #(argv = ["-help"], tip = "--help"),
+    #(argv = ["--replace"], tip = "subcommand 'run'"),
+    #(argv = ["-d"], tip = "subcommand 'run'"),
+    #(argv = ["--verbose=true"], tip = "--verbose"),
+    #(argv = ["run", "-port=8080", "web"], tip = "--port"),
+    #(argv = ["run", "web", "replace"], tip = "--replace"),
+  ]
+  for tc in tip_cases {
+    let #(argv~, tip~) = tc
+    assert_true(parse_err(argv).tip().contains(tip))
+  }
+
+  // Single-dash long flag typo
+  let e_sd1 = parse_err(["-verbose"])
+  assert_true(e_sd1.message().contains("-verbose"))
+  assert_true(e_sd1.tip().contains("--verbose"))
+  assert_true(e_sd1.tip().contains("leading '-'"))
+
+  // Case-flipped short flag
+  let _ = parse_matched(["-v"])
+  let e_case_root = parse_err(["-D"])
+  assert_true(
+    e_case_root.tip().contains("-d") || e_case_root.tip().contains("run"),
+  )
+  let e_case = parse_err(["run", "-D", "web"])
+  assert_true(e_case.tip().contains("-d"))
+  assert_true(e_case.tip().contains("--background"))
+
+  // Failed short cluster containing a valid first flag (-v + unknown x)
+  let e_vx = parse_err(["-vx"])
+  assert_true(e_vx.message().contains("-x"))
+}
+
+///|
+test "built-in help, resolve, hidden subcommands, negative numbers, trailing_var_arg" {
+  let hidden_cmd = @cli.Command::new("secret", "Internal tool", hidden=true)
+  let calc = @cli.Command::new(
+    "calc",
+    "Add delta",
+    allow_negative_numbers=true,
+    args=[@cli.Arg::new("DELTA", "Signed delta", required=true)],
+  )
+  let watch = @cli.Command::new(
+    "watch",
+    "Watch and exec",
+    trailing_var_arg=true,
+    options=[@cli.Opt::flag("primary", "Primary", short="p")],
+    args=[@cli.Arg::new("CMD", "Command", multiple=true)],
+  )
+  let root = @cli.Command::new(
+    "tool",
+    "Test tool",
+    arg_required_else_help=true,
+    subcommands=[
+      hidden_cmd,
+      calc,
+      watch,
+      @cli.Command::new(
+        "group",
+        "Group",
+        subcommand_required=true,
+        subcommands=[@cli.Command::new("start", "Start it")],
+      ),
+    ],
+  )
+
+  // arg_required_else_help
+  assert_true(root.parse([]) is Help(_))
+
+  // subcommand_required
+  let e_sub_req = expect_parse_err(() => root.parse(["group"]))
+  assert_true(e_sub_req.tip().contains("start"))
+
+  // Built-in help <subcommand...>
+  guard root.parse(["help", "group", "start"]) is Help(hs) else {
+    fail("expected nested help")
+  }
+  assert_eq(hs.path, "tool group start")
+
+  // resolve gives suggestions on nested typos
+  let e_res = expect_parse_err(() => root.resolve(["group", "strta"]))
+  assert_true(e_res.tip().contains("start"))
+
+  // Hidden subcommand parses and resolves, but stays out of help/completions/man/markdown/suggestions
+  assert_true(root.parse(["secret"]) is Matched(_))
+  let _ = root.resolve(["secret"])
+  assert_true(!root.render_help().contains("secret"))
+  assert_true(!root.completions(.Bash).contains("secret"))
+  assert_true(!root.completions(.Zsh).contains("secret"))
+  assert_true(!root.completions(.Fish).contains("secret"))
+  assert_true(!root.completions(.Nushell).contains("secret"))
+  assert_true(!root.man_page().contains("secret"))
+  assert_true(root.man_pages().iter().all(p => !p.0.contains("secret")))
+  assert_true(!root.markdown().contains("secret"))
+  let e_hid = expect_parse_err(() => root.parse(["secert"]))
+  assert_true(!e_hid.tip().contains("secret"))
+
+  // allow_negative_numbers accepts -5 and -0.5, rejects -x
+  guard root.parse(["calc", "-5"]) is Matched(mc1) else {
+    fail("expected -5 to parse")
+  }
+  assert_eq(mc1.child().unwrap().arg("DELTA"), Some("-5"))
+  guard root.parse(["calc", "-0.5"]) is Matched(mc2) else {
+    fail("expected -0.5 to parse")
+  }
+  assert_eq(mc2.child().unwrap().arg("DELTA"), Some("-0.5"))
+  let _ = expect_parse_err(() => root.parse(["calc", "-x"]))
+
+  // trailing_var_arg passes -u and --foo after first positional
+  guard root.parse(["watch", "-p", "cat", "-u", "--foo"]) is Matched(mw) else {
+    fail("expected trailing_var_arg match")
+  }
+  let w = mw.child().unwrap()
+  assert_true(w.has_flag("primary"))
+  assert_eq(w.args("CMD"), ["cat", "-u", "--foo"])
+}
+
+///|
+test "extract_color_arg and ParseError::render" {
+  let err = expect_parse_err(
+    () => { @cli.extract_color_arg(["--color=alwyas"], cmd_path="demo") },
+  )
+  assert_true(err.message().contains("alwyas"))
+  assert_true(err.tip().contains("always"))
+  assert_true(err.tip().contains("possible values"))
+
+  let plain = err.render(theme=@cli.Theme::plain())
+  assert_true(!plain.contains("\u{1b}["))
+  assert_true(plain.contains("error: invalid value 'alwyas'"))
+  assert_true(plain.contains("tip: did you mean 'always'?"))
+
+  let colored = err.render(theme=@cli.Theme::default(enabled=true))
+  assert_true(colored.contains("\u{1b}[33malwyas\u{1b}[0m"))
+  assert_true(colored.contains("\u{1b}[1;32malways\u{1b}[0m"))
+}
+
+///|
+test "global option bidirectional propagation and docs" {
+  let app = sample_app()
+
+  // Global before subcommand propagates down to child
+  guard app.parse(["--color=always", "run", "web"]) is Matched(m1) else {
+    fail("expected Matched")
+  }
+  assert_eq(m1.get_one("color"), Some("always"))
+  assert_eq(m1.value_source("color"), Some(Cli))
+  assert_eq(m1.child().unwrap().get_one("color"), Some("always"))
+  assert_eq(m1.child().unwrap().value_source("color"), Some(Cli))
+
+  // Global after subcommand propagates up to root
+  guard app.parse(["run", "--color=never", "web"]) is Matched(m2) else {
+    fail("expected Matched")
+  }
+  assert_eq(m2.get_one("color"), Some("never"))
+  assert_eq(m2.value_source("color"), Some(Cli))
+  assert_eq(m2.child().unwrap().get_one("color"), Some("never"))
+  assert_eq(m2.child().unwrap().value_source("color"), Some(Cli))
+
+  // Child overrides parent global
+  guard app.parse(["--color=always", "run", "--color=never", "web"]) is Matched(
+    m3
+  ) else {
+    fail("expected Matched")
+  }
+  assert_eq(m3.get_one("color"), Some("never"))
+  assert_eq(m3.child().unwrap().get_one("color"), Some("never"))
+
+  // Subcommand --help, help subcmd, resolve, man_pages, and markdown include globals
+  guard app.parse(["run", "--help"]) is Help(hs1) else { fail("expected Help") }
+  assert_true(hs1.render_help().contains("--color"))
+
+  guard app.parse(["help", "service", "start"]) is Help(hs2) else {
+    fail("expected nested Help")
+  }
+  assert_true(hs2.render_help().contains("--color"))
+
+  assert_true(
+    app.resolve(["service", "start"]).render_help().contains("--color"),
+  )
+
+  let pages = app.man_pages()
+  assert_true(pages[1].1.contains("\\-\\-color"))
+  assert_true(pages[3].1.contains("\\-\\-color"))
+
+  let md = app.markdown()
+  let run_idx = md.find("## `demo run`").unwrap()
+  assert_true(md[run_idx:].to_owned().contains("--color"))
+}
+
+///|
+test "multiple=false strictness, multiple=true, and overrides_self" {
+  let cmd = @cli.Command::new("cfg", "Config test").opt(
+    @cli.Opt::value("port", "Listen port", "<PORT>", short="p"),
+  ).opt(@cli.Opt::value("tag", "Tag", "<TAG>", multiple=true)).opt(
+    @cli.Opt::value("mode", "Mode", "<MODE>", overrides_self=true),
+  )
+
+  let e_dup = expect_parse_err(() => cmd.parse(["--port", "1", "--port", "2"]))
+  assert_true(e_dup.message().contains("cannot be used multiple times"))
+
+  let e_sdup = expect_parse_err(() => cmd.parse(["-p1", "-p", "2"]))
+  assert_true(e_sdup.message().contains("--port"))
+
+  guard cmd.parse(["--tag", "a", "--tag", "b"]) is Matched(mt) else {
+    fail("expected multiple match")
+  }
+  assert_eq(mt.get_many("tag"), ["a", "b"])
+
+  guard cmd.parse(["--mode", "fast", "--mode", "safe"]) is Matched(mo) else {
+    fail("expected overrides_self match")
+  }
+  assert_eq(mo.get_one("mode"), Some("safe"))
+  assert_eq(mo.get_many("mode"), ["safe"])
+}
+
+///|
+test "negatable flags, env overrides, suggestions, and completions" {
+  let cmd = @cli.Command::new("ui", "UI tool").opt(
+    @cli.Opt::flag("bars", "Show bars", negatable=true, env_var="UI_BARS"),
+  )
+
+  // Unset
+  guard cmd.parse([]) is Matched(m0) else { fail("expected Matched") }
+  assert_eq(m0.get_bool("bars"), None)
+  assert_eq(m0.value_source("bars"), None)
+
+  // Last-wins ordering
+  guard cmd.parse(["--bars", "--no-bars"]) is Matched(m1) else {
+    fail("expected Matched")
+  }
+  assert_eq(m1.get_bool("bars"), Some(false))
+  assert_eq(m1.value_source("bars"), Some(Cli))
+  assert_true(!m1.has_flag("bars"))
+
+  guard cmd.parse(["--no-bars", "--bars"]) is Matched(m2) else {
+    fail("expected Matched")
+  }
+  assert_eq(m2.get_bool("bars"), Some(true))
+  assert_true(m2.has_flag("bars"))
+
+  // Env false/0 and CLI override of env true
+  guard cmd.parse(
+    [],
+    env=k => if k == "UI_BARS" { Some("false") } else { None },
+  ) is Matched(m3) else {
+    fail("expected Matched")
+  }
+  assert_eq(m3.get_bool("bars"), Some(false))
+  assert_eq(m3.value_source("bars"), Some(Env))
+
+  guard cmd.parse(
+    ["--no-bars"],
+    env=k => {
+      if k == "UI_BARS" {
+        Some("1")
+      } else {
+        None
+      }
+    },
+  ) is Matched(m4) else {
+    fail("expected Matched")
+  }
+  assert_eq(m4.get_bool("bars"), Some(false))
+  assert_eq(m4.value_source("bars"), Some(Cli))
+
+  // Help, typo suggestion, and completions
+  assert_true(cmd.render_help().contains("--[no-]bars"))
+  let e_typo = expect_parse_err(() => cmd.parse(["--no-brs"]))
+  assert_true(e_typo.tip().contains("--no-bars"))
+  let _ = expect_parse_err(() => cmd.parse(["--no-bars=true"]))
+  assert_true(cmd.completions(.Bash).contains("--no-bars"))
+  assert_true(cmd.completions(.Zsh).contains("--no-bars"))
+  assert_true(cmd.completions(.Fish).contains("-l no-bars"))
+  assert_true(cmd.completions(.Nushell).contains("--no-bars"))
+}
+
+///|
+test "conflicts_with and requires constraints" {
+  let cmd = @cli.Command::new("emit", "Emit output").opt(
+    @cli.Opt::flag("json", "Emit JSON", global=true, conflicts_with=["quiet"]),
+  ).opt(@cli.Opt::flag("quiet", "Quiet mode", negatable=true)).opt(
+    @cli.Opt::value("format", "Output format", "<FMT>", default_val="text"),
+  ).opt(
+    @cli.Opt::value("output", "Output file", "<FILE>", requires=["format"]),
+  ).subcommand(@cli.Command::new("run", "Run emit"))
+
+  // Default value does NOT satisfy requires
+  let e_req = expect_parse_err(() => cmd.parse(["--output", "out.txt"]))
+  assert_true(e_req.message().contains("--output"))
+  assert_true(e_req.message().contains("--format"))
+  assert_true(e_req.render().contains("tip:"))
+
+  // Explicit CLI value satisfies requires
+  guard cmd.parse(["--output", "out.txt", "--format", "csv"]) is Matched(
+    _
+  ) else {
+    fail("expected Matched")
+  }
+
+  // Symmetric conflict check
+  let e_conf1 = expect_parse_err(() => cmd.parse(["--json", "--quiet"]))
+  assert_true(e_conf1.message().contains("--json"))
+  assert_true(e_conf1.message().contains("--quiet"))
+
+  // Negated flag does NOT trigger conflict
+  guard cmd.parse(["--json", "--no-quiet"]) is Matched(_) else {
+    fail("expected Matched with --no-quiet")
+  }
+
+  // Works with global option and subcommand
+  let e_glob_conf = expect_parse_err(
+    () => { cmd.parse(["--quiet", "run", "--json"]) },
+  )
+  assert_true(e_glob_conf.message().contains("--json"))
+}
+
+///|
+test "value_delimiter splitting and validation" {
+  let cmd = @cli.Command::new("fetch", "Fetch info").opt(
+    @cli.Opt::value(
+      "modules",
+      "Modules to show",
+      "<LIST>",
+      value_delimiter=",",
+      multiple=true,
+      possible_values=["os", "cpu", "mem", "gpu"],
+      env_var="FETCH_MODULES",
+    ),
+  )
+
+  guard cmd.parse(["--modules", "os,cpu,mem"]) is Matched(m1) else {
+    fail("expected Matched")
+  }
+  assert_eq(m1.get_many("modules"), ["os", "cpu", "mem"])
+  assert_eq(m1.value_source("modules"), Some(Cli))
+
+  guard cmd.parse(["--modules", "os,cpu", "--modules", "gpu"]) is Matched(
+    m2
+  ) else {
+    fail("expected Matched")
+  }
+  assert_eq(m2.get_many("modules"), ["os", "cpu", "gpu"])
+
+  let e_bad = expect_parse_err(() => cmd.parse(["--modules", "os,cp"]))
+  assert_true(e_bad.message().contains("cp"))
+  assert_true(e_bad.tip().contains("cpu"))
+
+  guard cmd.parse(
+    [],
+    env=k => {
+      if k == "FETCH_MODULES" {
+        Some("os,gpu")
+      } else {
+        None
+      }
+    },
+  ) is Matched(m3) else {
+    fail("expected Matched from env")
+  }
+  assert_eq(m3.get_many("modules"), ["os", "gpu"])
+  assert_eq(m3.value_source("modules"), Some(Env))
+}
+
+///|
+test "Opt.hidden, Opt.aliases, and Command.after_help" {
+  let cmd = @cli.Command::new("app", "App desc").opt(
+    @cli.Opt::value(
+      "config",
+      "Config path",
+      "<PATH>",
+      aliases=["cfg"],
+      possible_values=["a", "b"],
+    ),
+  ).opt(@cli.Opt::flag("secret-flag", "Internal flag", hidden=true)).after_help(
+    "See docs at https://example.com",
+  )
+
+  // Alias and hidden flag parse as expected.
+  guard cmd.parse(["--cfg", "a", "--secret-flag"]) is Matched(m) else {
+    fail("expected Matched")
+  }
+  assert_eq(m.get_one("config"), Some("a"))
+  assert_true(m.has_flag("secret-flag"))
+
+  // Help/completions/man/markdown show alias & after_help, hide secret-flag
+  let help = cmd.render_help()
+  assert_true(help.contains("[aliases: --cfg]"))
+  assert_true(help.contains("See docs at https://example.com"))
+  assert_true(!help.contains("secret-flag"))
+
+  let bash = cmd.completions(.Bash)
+  assert_true(bash.contains("--cfg"))
+  assert_true(bash.contains("--cfg)"))
+  assert_true(!bash.contains("secret-flag"))
+
+  let zsh = cmd.completions(.Zsh)
+  assert_true(zsh.contains("--cfg"))
+  assert_true(!zsh.contains("secret-flag"))
+
+  let fish = cmd.completions(.Fish)
+  assert_true(fish.contains("-l cfg"))
+  assert_true(!fish.contains("secret-flag"))
+
+  let nu = cmd.completions(.Nushell)
+  assert_true(nu.contains("--cfg"))
+  assert_true(!nu.contains("secret-flag"))
+
+  let man = cmd.man_page()
+  assert_true(man.contains("[aliases: \\-\\-cfg]"))
+  assert_true(man.contains(".SH NOTES"))
+  assert_true(!man.contains("secret-flag"))
+
+  let md = cmd.markdown()
+  assert_true(md.contains("[aliases: --cfg]"))
+  assert_true(md.contains("See docs at https://example.com"))
+  assert_true(!md.contains("secret-flag"))
+
+  // Hidden option excluded from typo suggestions
+  let e_hid = expect_parse_err(() => cmd.parse(["--secret-flg"]))
+  assert_true(!e_hid.tip().contains("secret-flag"))
+}
+
+///|
+test "parse_i64, typed positional getters, and value/arg sources" {
+  assert_eq(@cli.parse_i64("9223372036854775807"), Some(9223372036854775807L))
+  assert_eq(@cli.parse_i64("-9223372036854775808"), Some(-9223372036854775808L))
+  assert_true(@cli.parse_i64("9223372036854775808") is None)
+  assert_true(@cli.parse_i64("-9223372036854775809") is None)
+
+  let cmd = @cli.Command::new(
+    "math",
+    "Math tool",
+    allow_negative_numbers=true,
+  ).opt(@cli.Opt::value("id", "Big ID", "<ID>", default_val="42")).arg(
+    @cli.Arg::new("n", "Int32", required=true),
+  ).arg(@cli.Arg::new("big", "Int64", required=true)).arg(
+    @cli.Arg::new("ratio", "Double", default_val="1.5"),
+  )
+
+  guard cmd.parse(["-7", "9000000000"]) is Matched(m) else {
+    fail("expected Matched")
+  }
+  assert_eq(m.get_i64("id"), Some(42L))
+  assert_eq(m.value_source("id"), Some(Default))
+  assert_eq(m.arg_i32("n"), Some(-7))
+  assert_eq(m.arg_source("n"), Some(Cli))
+  assert_eq(m.arg_i64("big"), Some(9000000000L))
+  assert_eq(m.arg_double("ratio"), Some(1.5))
+  assert_eq(m.arg_source("ratio"), Some(Default))
+
+  guard cmd.parse(["nope", "123", "bad"]) is Matched(m_bad) else {
+    fail("expected Matched")
+  }
+  let _ = expect_parse_err(() => m_bad.arg_i32("n"))
+  let _ = expect_parse_err(() => m_bad.arg_double("ratio"))
+}
+
+///|
+test "non-BMP Unicode preservation in ParseError::render" {
+  let err = @cli.ParseError::new(
+    "invalid value '🦀' for '--emoji' 🚀 (doesn't match 🎉)",
+    tip="did you mean '🐙'? 𐍈",
+    usage="app [OPTIONS] <TARGET>",
+    help_cmd="app --help",
+  )
+  let rendered = err.render(theme=@cli.Theme::default(enabled=true))
+  let plain = @ansi.strip_ansi(rendered)
+  assert_true(
+    plain.contains("invalid value '🦀' for '--emoji' 🚀 (doesn't match 🎉)"),
+  )
+  assert_true(plain.contains("did you mean '🐙'? 𐍈"))
+  assert_true(rendered.contains("\u{1b}[33m🦀\u{1b}[0m"))
+  assert_true(rendered.contains("\u{1b}[1;32m🐙\u{1b}[0m"))
+}
+
+///|
+test "value-taking options reject hyphen-prefixed flags unless allowed" {
+  let cmd = @cli.Command::new("tool", "Flag swallowing test").opt(
+    @cli.Opt::value("out", "Output path", "<PATH>", short="o"),
+  ).opt(
+    @cli.Opt::value(
+      "pattern",
+      "Pattern",
+      "<PAT>",
+      short="p",
+      allow_hyphen_values=true,
+    ),
+  ).opt(@cli.Opt::flag("verbose", "Verbose", short="v"))
+
+  // Reject next flag token for normal option
+  let e1 = expect_parse_err(() => cmd.parse(["--out", "--verbose"]))
+  assert_true(e1.message().contains("a value is required"))
+  let e2 = expect_parse_err(() => cmd.parse(["-o", "-v"]))
+  assert_true(e2.message().contains("a value is required"))
+  let e3 = expect_parse_err(() => cmd.parse(["--out", "-5"]))
+  assert_true(e3.message().contains("a value is required"))
+
+  // Bare "-" is accepted as stdin/stdout convention
+  guard cmd.parse(["--out", "-"]) is Matched(m_dash) else {
+    fail("expected bare '-' to succeed")
+  }
+  assert_eq(m_dash.get_one("out"), Some("-"))
+  guard cmd.parse(["-o", "-"]) is Matched(m_sdash) else {
+    fail("expected -o - to succeed")
+  }
+  assert_eq(m_sdash.get_one("out"), Some("-"))
+
+  // Inline = values always work even when hyphen-prefixed
+  guard cmd.parse(["--out=-v"]) is Matched(m_eq) else {
+    fail("expected inline --out=-v")
+  }
+  assert_eq(m_eq.get_one("out"), Some("-v"))
+  guard cmd.parse(["-o=-v"]) is Matched(m_seq) else {
+    fail("expected inline -o=-v")
+  }
+  assert_eq(m_seq.get_one("out"), Some("-v"))
+
+  // allow_hyphen_values accepts --verbose and -v, but never "--"
+  guard cmd.parse(["--pattern", "--verbose"]) is Matched(m_hy) else {
+    fail("expected allow_hyphen_values to accept --verbose")
+  }
+  assert_eq(m_hy.get_one("pattern"), Some("--verbose"))
+  assert_true(!m_hy.has_flag("verbose"))
+  let e_sep = expect_parse_err(() => cmd.parse(["--pattern", "--"]))
+  assert_true(e_sep.message().contains("a value is required"))
+
+  // allow_negative_numbers allows negative numbers for value opts too
+  let num_cmd = @cli.Command::new(
+    "num",
+    "Num",
+    allow_negative_numbers=true,
+  ).opt(@cli.Opt::value("offset", "Offset", "<N>"))
+  guard num_cmd.parse(["--offset", "-42.5"]) is Matched(m_neg) else {
+    fail("expected negative number opt value")
+  }
+  assert_eq(m_neg.get_one("offset"), Some("-42.5"))
+  let _ = expect_parse_err(() => num_cmd.parse(["--offset", "-abc"]))
+
+  // extract_color_arg rejects hyphen-prefixed next token
+  let e_col1 = expect_parse_err(
+    () => { @cli.extract_color_arg(["--color", "--help"]) },
+  )
+  assert_true(e_col1.message().contains("a value is required"))
+  let e_col2 = expect_parse_err(
+    () => { @cli.extract_color_arg(["--color", "--", "run"]) },
+  )
+  assert_true(e_col2.message().contains("a value is required"))
+}

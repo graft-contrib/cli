@@ -1,0 +1,10 @@
+export_macros = "./macros"
+mbt_compat = "strict"
+
+uses {
+  "graft-contrib/cli/internal/macros" @gen,
+}
+
+uses {
+  "graft-contrib/cli/macros" @cli,
+} for "wbtest"
